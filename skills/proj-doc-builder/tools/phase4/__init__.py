@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import phase4_exit as _core
 
-# Re-export core constants, classes, and entrypoints
 EXIT_OK = _core.EXIT_OK
 EXIT_REFUSED = _core.EXIT_REFUSED
 EXIT_OPERATIONAL_FAILURE = _core.EXIT_OPERATIONAL_FAILURE
@@ -23,16 +22,22 @@ RECEIPT_FILENAME = _core.RECEIPT_FILENAME
 PAYLOAD_DIRNAME = _core.PAYLOAD_DIRNAME
 QUARANTINE_REASON = _core.QUARANTINE_REASON
 
-Phase4Error = _core.Phase4Error
 Phase4Refusal = _core.Phase4Refusal
 Phase4OperationalError = _core.Phase4OperationalError
+Phase4Error = _core.Phase4Refusal
 ReceiptRecord = _core.ReceiptRecord
-ProjectAnalysis = _core.ProjectAnalysis
+Analysis = _core.Analysis
+ProjectAnalysis = _core.Analysis
+SourceInventory = _core.SourceInventory
 
 analyze_project = _core.analyze_project
-quarantine_candidates = _core.quarantine_candidates
+analyze_snapshot = _core.analyze_snapshot
+report_project = _core.report_project
+apply_quarantine = _core.apply_quarantine
+quarantine_candidates = _core.apply_quarantine
 restore_receipt = _core.restore_receipt
-recover_pending_transactions = _core.recover_pending_transactions
+pending_recovery_status = _core.pending_recovery_status
+recover_pending_transactions = getattr(_core, "_recover_pending_transaction", None)
 main = _core.main
 
 __all__ = [
@@ -44,14 +49,20 @@ __all__ = [
     "RECEIPT_FILENAME",
     "PAYLOAD_DIRNAME",
     "QUARANTINE_REASON",
-    "Phase4Error",
     "Phase4Refusal",
     "Phase4OperationalError",
+    "Phase4Error",
     "ReceiptRecord",
+    "Analysis",
     "ProjectAnalysis",
+    "SourceInventory",
     "analyze_project",
+    "analyze_snapshot",
+    "report_project",
+    "apply_quarantine",
     "quarantine_candidates",
     "restore_receipt",
+    "pending_recovery_status",
     "recover_pending_transactions",
     "main",
 ]

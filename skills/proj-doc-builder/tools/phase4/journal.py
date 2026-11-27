@@ -7,16 +7,16 @@ import phase4_exit as _core
 
 transaction_fault = getattr(_core, "_transaction_fault", None)
 new_transaction_id = getattr(_core, "_new_transaction_id", None)
-journal_base = getattr(_core, "_journal_base", None)
-write_transaction_journal = getattr(_core, "_write_transaction_journal", None)
+pending_transaction = getattr(_core, "_pending_transaction", None)
 clear_transaction_journal = getattr(_core, "_clear_transaction_journal", None)
-recover_single_transaction = getattr(_core, "_recover_single_transaction", None)
+recover_pending_transaction = getattr(_core, "_recover_pending_transaction", None)
+recover_single_transaction = recover_pending_transaction
 
 __all__ = [
     "transaction_fault",
     "new_transaction_id",
-    "journal_base",
-    "write_transaction_journal",
+    "pending_transaction",
     "clear_transaction_journal",
+    "recover_pending_transaction",
     "recover_single_transaction",
 ]

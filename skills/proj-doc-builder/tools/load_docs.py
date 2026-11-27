@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import claude_doc_index
+import proj_doc_config
 import project_docs_contract as contract
 
 EXIT_OK = 0
@@ -60,15 +61,28 @@ def _text_result(mode: str, code: str, message: str) -> dict[str, Any]:
     }
 
 
-def _load_verified_manifest(docs_root: Path, mode: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int]:
+def _load_verified_manifest(
+    docs_root: Path,
+    mode: str,
+    *,
+    target_paths: Sequence[str] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int]:
     """Return ``(manifest, error_result, exit_code)``; exactly one is non-None."""
 
     try:
-        manifest = contract.load_manifest(
-            docs_root,
-            verify_files=True,
-            verify_complete_set=True,
-        )
+        if target_paths is not None:
+            manifest = contract.load_manifest(
+                docs_root,
+                verify_files=True,
+                verify_complete_set=False,
+                target_paths=target_paths,
+            )
+        else:
+            manifest = contract.load_manifest(
+                docs_root,
+                verify_files=True,
+                verify_complete_set=True,
+            )
     except FileNotFoundError:
         return None, _text_result(
             mode,
@@ -182,7 +196,16 @@ def overview(
         "documents": documents,
     }
     if include_tree:
-        result["tree"] = claude_doc_index.render_document_tree(manifest)
+        try:
+            idx_cfg = proj_doc_config.load_project_config(docs_root.parent).claude_index
+            result["tree"] = claude_doc_index.render_document_tree(
+                manifest,
+                max_bytes=idx_cfg.max_bytes,
+                max_depth=idx_cfg.max_depth,
+                collapse_threshold=idx_cfg.collapse_threshold,
+            )
+        except (OSError, proj_doc_config.ConfigError):
+            result["tree"] = claude_doc_index.render_document_tree(manifest)
     if len(documents) < len(entries):
         result["omitted"] = {
             "documents": len(entries) - len(documents),
@@ -274,24 +297,38 @@ def execute(
     except OSError as exc:
         return _text_result(mode, "project-root-invalid", str(exc)), EXIT_INPUT_ERROR
 
+    if mode == "target":
+        if requested is None:
+            return _text_result(mode, "target-required", "--target is required for target mode"), EXIT_INPUT_ERROR
+        try:
+            normalized_target = _normalize_target(requested)
+        except (contract.PathValidationError, ValueError) as exc:
+            return _text_result("target", "unsafe-target", str(exc)), EXIT_INPUT_ERROR
+        manifest, error, exit_code = _load_verified_manifest(
+            docs_root,
+            mode,
+            target_paths=(normalized_target,),
+        )
+        if manifest is None:
+            assert error is not None
+            return error, exit_code
+        return target(manifest, docs_root, requested, section=section)
+
+    if mode != "overview":
+        return _text_result(mode, "unknown-mode", f"unsupported mode {mode!r}"), EXIT_INPUT_ERROR
+
     manifest, error, exit_code = _load_verified_manifest(docs_root, mode)
     if manifest is None:
         assert error is not None
         return error, exit_code
 
-    if mode == "overview":
-        return overview(
-            manifest,
-            docs_root,
-            limit=limit,
-            sections=sections,
-            include_tree=include_tree,
-        ), EXIT_OK
-    if mode == "target":
-        if requested is None:
-            return _text_result(mode, "target-required", "--target is required for target mode"), EXIT_INPUT_ERROR
-        return target(manifest, docs_root, requested, section=section)
-    return _text_result(mode, "unknown-mode", f"unsupported mode {mode!r}"), EXIT_INPUT_ERROR
+    return overview(
+        manifest,
+        docs_root,
+        limit=limit,
+        sections=sections,
+        include_tree=include_tree,
+    ), EXIT_OK
 
 
 def _parser() -> argparse.ArgumentParser:

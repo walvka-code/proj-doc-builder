@@ -36,6 +36,7 @@ import claude_doc_index
 import link_check
 import normalize_markers
 import phase4_exit
+import proj_doc_config
 import project_docs_contract as contract
 import scan_dirs
 import validate_doc
@@ -592,18 +593,18 @@ def _snapshot_directory_records(
     return [dict(item) for item in records]
 
 
-def _stage_source_snapshot(
-    stage_root: Path,
+def _extract_virtual_source_inventories(
     scan_candidate: Mapping[str, Any],
-) -> set[str]:
-    """Materialize only names/inventories captured by the stable source scan."""
+) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
+    """Build in-memory per-directory source inventories from the stable scan snapshot.
 
-    known_paths: set[str] = set()
+    This replaces materializing thousands of 0-byte stub files under %TEMP%
+    while preserving strict validation of snapshot structure and collisions.
+    """
+
+    inventories: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
     for record in _snapshot_directory_records(scan_candidate):
         relative = str(record["path"])
-        source_dir = stage_root.joinpath(*PurePosixPath(relative).parts)
-        source_dir.mkdir(parents=True, exist_ok=True)
-        known_paths.add(relative.casefold())
         snapshot = record.get("snapshot")
         if not isinstance(snapshot, Mapping):
             raise SyncInputError(f"source snapshot is malformed: {relative}")
@@ -611,22 +612,40 @@ def _stage_source_snapshot(
         files = snapshot.get("files", [])
         if not isinstance(children, list) or not isinstance(files, list):
             raise SyncInputError(f"source inventory is malformed: {relative}")
+        child_names: list[str] = []
+        child_set: set[str] = set()
         for child in children:
             if not isinstance(child, str):
                 raise SyncInputError(f"source child name is malformed: {relative}")
-            (source_dir / child).mkdir(exist_ok=True)
+            child_names.append(child)
+            child_set.add(child)
+        file_names: list[str] = []
         for file_info in files:
             if not isinstance(file_info, Mapping) or not isinstance(
                 file_info.get("name"), str
             ):
                 raise SyncInputError(f"source file snapshot is malformed: {relative}")
-            source_file = source_dir / str(file_info["name"])
-            if source_file.exists() and source_file.is_dir():
+            file_name = str(file_info["name"])
+            if file_name in child_set:
                 raise SyncInputError(
                     f"source snapshot has a file/directory collision: {relative}"
                 )
-            source_file.write_bytes(b"")
-    return known_paths
+            file_names.append(file_name)
+        inventories[relative.casefold()] = (
+            tuple(sorted(file_names)),
+            tuple(sorted(child_names)),
+        )
+    return inventories
+
+
+def _stage_source_snapshot(
+    stage_root: Path,
+    scan_candidate: Mapping[str, Any],
+) -> set[str]:
+    """Compatibility helper returning known folded source paths without writing stubs."""
+
+    del stage_root
+    return set(_extract_virtual_source_inventories(scan_candidate))
 
 
 def _phase4_source_inventory(
@@ -672,7 +691,7 @@ def _compact_failed_checks(result: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 def _validate_documents(
     source_snapshot_root: Path,
-    known_source_paths: set[str],
+    virtual_inventories: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]],
     stage_docs: Path,
     manifest: Mapping[str, Any],
     scan_candidate: Mapping[str, Any],
@@ -699,21 +718,19 @@ def _validate_documents(
     ) -> tuple[str, bool, dict[str, Any] | None]:
         relative = entry["path"]
         source_relative = "" if relative.casefold() == "index.md" else relative[:-3]
-        if source_relative.casefold() not in known_source_paths:
+        folded_source = source_relative.casefold()
+        if folded_source not in virtual_inventories:
             return relative, True, None
         source_dir = source_snapshot_root.joinpath(
             *PurePosixPath(source_relative).parts
         )
-        if not source_dir.is_dir():
-            raise SyncInputError(
-                f"frozen source snapshot is missing a known directory: {source_relative}"
-            )
         staged_doc = stage_docs.joinpath(*PurePosixPath(relative).parts)
         result = validate_doc.validate_doc(
             staged_doc,
             source_dir,
             project_docs_dir=stage_docs,
             project_root=source_snapshot_root,
+            source_inventory=virtual_inventories[folded_source],
         )
         summary = None
         if result["failed"] or result["error_code"] is not None:
@@ -772,6 +789,9 @@ def _phase4_report(
     stage_docs: Path,
     manifest: Mapping[str, Any],
     source_inventory: phase4_exit.SourceInventory,
+    *,
+    precomputed_links: tuple[dict[str, set[str]], list[dict[str, str]]] | None = None,
+    preverified_manifest: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, str]], list[dict[str, str]]]:
     # Bind Phase 4 to the same stable scanner inventory used by changed-document
     # validation.  It must not independently observe a transient live source tree.
@@ -780,6 +800,8 @@ def _phase4_report(
         stage_docs,
         dict(manifest),
         source_inventory=source_inventory,
+        precomputed_links=precomputed_links,
+        preverified_manifest=preverified_manifest,
     )
     result = phase4_exit.analysis_result(analysis, action="report", mode="report-only")
     errors = [dict(item) for item in result.get("errors", [])]
@@ -1723,6 +1745,59 @@ def _require_terminal_publish_state(
 
 
 
+def _prune_publish_history(paths: ProjectPaths, keep_history: Path) -> None:
+    """Best-effort retention cap for historical publish journals."""
+
+    try:
+        max_entries = proj_doc_config.load_project_config(
+            paths.root
+        ).publish.max_history_entries
+    except (OSError, proj_doc_config.ConfigError):
+        max_entries = proj_doc_config.DEFAULT_PUBLISH_MAX_HISTORY
+    if max_entries <= 0:
+        return
+    journal_path = _publish_journal_path(paths)
+    prefix = f"{journal_path.stem}{_PUBLISH_HISTORY_MARKER}"
+    if not keep_history.name.startswith(prefix):
+        marker_index = keep_history.name.find(_PUBLISH_HISTORY_MARKER)
+        if marker_index < 0:
+            return
+        prefix = keep_history.name[: marker_index + len(_PUBLISH_HISTORY_MARKER)]
+    try:
+        candidates: list[tuple[int, str, Path]] = []
+        for entry in keep_history.parent.iterdir():
+            name = entry.name
+            if not name.startswith(prefix) or not name.endswith(".json"):
+                continue
+            if _is_reparse(entry):
+                continue
+            try:
+                info = entry.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            candidates.append((info.st_mtime_ns, name, entry))
+    except OSError:
+        return
+    if len(candidates) <= max_entries:
+        return
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    kept_names = {keep_history.name}
+    kept_count = 1
+    for _mtime, name, entry in candidates:
+        if name in kept_names:
+            continue
+        if kept_count < max_entries:
+            kept_names.add(name)
+            kept_count += 1
+            continue
+        try:
+            entry.unlink()
+        except OSError:
+            pass
+
+
 def _finalize_publish_journal(
     paths: ProjectPaths,
     loaded: LoadedPublishJournal,
@@ -1733,6 +1808,7 @@ def _finalize_publish_journal(
     retained_artifact = _retire_publish_artifact_root(paths, loaded.journal)
     _cleanup_publish_journal_temps(_publish_journal_path(paths))
     history = _retire_publish_finalization_journal(paths, loaded)
+    _prune_publish_history(paths, history)
     return {
         "phase": loaded.phase,
         "history": history.as_posix(),
@@ -2972,20 +3048,20 @@ def _prepare(
         force_full=force_full,
         manifest_generation_id=manifest["generation_id"],
     )
+    project_config = proj_doc_config.load_project_config(paths.root)
     source_snapshot_root = stage_docs.parent
-    known_source_paths = _stage_source_snapshot(
-        source_snapshot_root,
-        scan_candidate,
-    )
+    virtual_inventories = _extract_virtual_source_inventories(scan_candidate)
     source_inventory = _phase4_source_inventory(scan_candidate)
     validation, validation_errors = _validate_documents(
         source_snapshot_root,
-        known_source_paths,
+        virtual_inventories,
         stage_docs,
         manifest,
         scan_candidate,
     )
-    broken_count, broken = link_check.check_links(stage_docs)
+    broken_count, broken, inbound_links, invalid_links = (
+        link_check.check_links_with_graph(stage_docs)
+    )
     links = {"ok": broken_count == 0, "broken_count": broken_count, "broken": broken}
     link_errors = (
         [
@@ -3003,6 +3079,8 @@ def _prepare(
         stage_docs,
         manifest,
         source_inventory,
+        precomputed_links=(inbound_links, invalid_links),
+        preverified_manifest=True,
     )
     phase4_counts = phase4.get("counts", {})
     phase4_candidates = (
@@ -3027,6 +3105,9 @@ def _prepare(
     claude_candidate = claude_doc_index.replace_doc_tree_section(
         original_claude,
         manifest,
+        max_bytes=project_config.claude_index.max_bytes,
+        max_depth=project_config.claude_index.max_depth,
+        collapse_threshold=project_config.claude_index.collapse_threshold,
     )
     claude_changed = claude_candidate != original_claude
 

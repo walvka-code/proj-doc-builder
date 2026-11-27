@@ -236,6 +236,16 @@ class MarkdownLinkResult:
         return self.disposition is LinkDisposition.LOCAL_DOCUMENT
 
 
+def _is_stat_link_or_reparse(info: os.stat_result) -> bool:
+    """Return whether an ``lstat`` result represents a symlink or reparse point."""
+
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attributes = getattr(info, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attributes & reparse_flag)
+
+
 def _is_link_or_reparse_path(path: Path) -> bool:
     """Return whether an existing path is a link, junction, or reparse point."""
 
@@ -243,14 +253,7 @@ def _is_link_or_reparse_path(path: Path) -> bool:
         info = path.lstat()
     except FileNotFoundError:
         return False
-    attributes = getattr(info, "st_file_attributes", 0)
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    is_junction = getattr(path, "is_junction", None)
-    try:
-        junction = bool(callable(is_junction) and is_junction())
-    except OSError as exc:
-        raise LockError(f"cannot inspect lock path {path}: {exc}") from exc
-    return stat.S_ISLNK(info.st_mode) or junction or bool(attributes & reparse_flag)
+    return _is_stat_link_or_reparse(info)
 
 
 def _same_file_identity(first: os.stat_result, second: os.stat_result) -> bool:
@@ -1010,13 +1013,13 @@ def _is_reparse_point(path: Path) -> bool:
     return bool(attributes & marker)
 
 
-def _is_directory_link_or_junction(path: Path) -> bool:
-    junction_check = getattr(path, "is_junction", None)
-    return bool(
-        path.is_symlink()
-        or _is_reparse_point(path)
-        or (junction_check is not None and junction_check())
-    )
+def _is_directory_link_or_junction(
+    path: Path,
+    *,
+    stat_result: os.stat_result | None = None,
+) -> bool:
+    info = stat_result if stat_result is not None else path.lstat()
+    return _is_stat_link_or_reparse(info)
 
 
 def _read_checked_document_fd(root: Path, pure_path: PurePosixPath) -> bytes:
@@ -1025,7 +1028,7 @@ def _read_checked_document_fd(root: Path, pure_path: PurePosixPath) -> bytes:
     for index, segment in enumerate(pure_path.parts):
         current = current / segment
         current_stat = current.lstat()
-        if current.is_symlink() or _is_reparse_point(current):
+        if _is_stat_link_or_reparse(current_stat):
             raise PathValidationError(
                 f"document path contains a symlink or reparse point: {pure_path.as_posix()}"
             )
@@ -1053,7 +1056,7 @@ def _read_checked_document_fd(root: Path, pure_path: PurePosixPath) -> bytes:
             raise PathValidationError(
                 f"document changed while it was being opened: {pure_path.as_posix()}"
             )
-        if _is_reparse_point(lexical) or not stat.S_ISREG(opened.st_mode):
+        if _is_stat_link_or_reparse(after) or not stat.S_ISREG(opened.st_mode):
             raise PathValidationError(
                 f"document is not a stable regular file: {pure_path.as_posix()}"
             )
@@ -1721,9 +1724,7 @@ def discover_active_markdown_paths(docs_root: PathLike) -> list[str]:
     def visit(directory: Path) -> None:
         try:
             before = directory.lstat()
-            if _is_directory_link_or_junction(directory) or not stat.S_ISDIR(
-                before.st_mode
-            ):
+            if _is_stat_link_or_reparse(before) or not stat.S_ISDIR(before.st_mode):
                 raise PathValidationError(
                     f"active document directory is indirect or invalid: {directory}"
                 )
@@ -1740,7 +1741,7 @@ def discover_active_markdown_paths(docs_root: PathLike) -> list[str]:
                 f"cannot securely enumerate active documents: {directory}"
             ) from exc
 
-        if _is_directory_link_or_junction(directory) or not _same_file_identity(
+        if _is_stat_link_or_reparse(after) or not _same_file_identity(
             before,
             after,
         ):
@@ -1751,8 +1752,8 @@ def discover_active_markdown_paths(docs_root: PathLike) -> list[str]:
         for item in entries:
             path = Path(item.path)
             try:
-                item_stat = path.lstat()
-                indirect = _is_directory_link_or_junction(path)
+                item_stat = item.stat(follow_symlinks=False)
+                indirect = _is_stat_link_or_reparse(item_stat)
             except OSError as exc:
                 raise PathValidationError(
                     f"active document path changed while scanning: {path}"
@@ -1873,10 +1874,21 @@ def build_manifest(
             "docs_root label must be a non-empty NUL-free string"
         )
 
-    files = [
-        _document_record(root, relative_path, fallback_synced_at=synced_at)
-        for relative_path in discover_active_markdown_paths(root)
-    ]
+    active_paths = discover_active_markdown_paths(root)
+    if len(active_paths) > 1:
+        max_workers = min(32, (os.cpu_count() or 4) * 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            files = list(
+                executor.map(
+                    lambda rel: _document_record(root, rel, fallback_synced_at=synced_at),
+                    active_paths,
+                )
+            )
+    else:
+        files = [
+            _document_record(root, relative_path, fallback_synced_at=synced_at)
+            for relative_path in active_paths
+        ]
     files.sort(key=lambda entry: entry["path"])
     manifest = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
@@ -1888,7 +1900,12 @@ def build_manifest(
         "depth_counts": _depth_counts(files),
         "last_synced": synced_at,
     }
-    return validate_manifest_v2(manifest, root, verify_files=True)
+    return validate_manifest_v2(
+        manifest,
+        root,
+        verify_files=False,
+        verify_complete_set=False,
+    )
 
 
 def _require_mapping(value: Any, field: str) -> Mapping[str, Any]:
@@ -1972,6 +1989,7 @@ def validate_manifest_v2(
     *,
     verify_files: bool = True,
     verify_complete_set: bool = True,
+    target_paths: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Strictly validate a schema-v2 manifest and return an isolated copy."""
 
@@ -2000,6 +2018,11 @@ def validate_manifest_v2(
     files: list[dict[str, Any]] = []
     paths: list[str] = []
     root = _resolved_docs_root(docs_root)
+    target_set: set[str] | None = (
+        {validate_manifest_relative_path(item).as_posix() for item in target_paths}
+        if target_paths is not None
+        else None
+    )
 
     verify_tasks: list[tuple[str, int, str, str, str, str, Path, str]] = []
     for index, raw_entry in enumerate(files_value):
@@ -2031,11 +2054,11 @@ def validate_manifest_v2(
             f"files[{index}].synced_at",
         )
 
-        if verify_files:
+        if verify_files and (target_set is None or path in target_set):
             verify_tasks.append(
                 (path, byte_count, digest, synced_at, title, status, root, manifest_synced_at)
             )
-        else:
+        elif target_set is None:
             resolve_manifest_document(root, path, must_exist=False)
         files.append(entry)
 
@@ -2142,6 +2165,7 @@ def validate_manifest(
     *,
     verify_files: bool = True,
     verify_complete_set: bool = True,
+    target_paths: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Validate v2 or normalize legacy v1 without writing it back."""
 
@@ -2166,6 +2190,7 @@ def validate_manifest(
             docs_root,
             verify_files=verify_files,
             verify_complete_set=verify_complete_set,
+            target_paths=target_paths,
         )
     raise ManifestSchemaError(
         f"unsupported manifest schema_version: {schema_version!r}"
@@ -2192,6 +2217,7 @@ def load_manifest(
     docs_root: PathLike | None = None,
     verify_files: bool = True,
     verify_complete_set: bool = True,
+    target_paths: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Strictly load and validate ``_manifest.json`` or a supplied JSON path."""
 
@@ -2204,6 +2230,7 @@ def load_manifest(
         root,
         verify_files=verify_files,
         verify_complete_set=verify_complete_set,
+        target_paths=target_paths,
     )
 
 

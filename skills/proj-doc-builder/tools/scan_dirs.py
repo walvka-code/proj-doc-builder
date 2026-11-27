@@ -28,30 +28,10 @@ from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
+import proj_doc_config
 import project_docs_contract as contract
 
-EXCLUDE_NAMES = {
-    ".git",
-    ".svn",
-    ".venv",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    "node_modules",
-    ".lingma",
-    ".deepseek",
-    ".vscode",
-    ".idea",
-    ".settings",
-    ".dsh",
-    "Debug",
-    "test_reports",
-    "_extract",
-    "target",
-    "project_docs",
-    "sub_plan",
-    ".hypothesis",
-}
+EXCLUDE_NAMES = set(proj_doc_config.DEFAULT_EXCLUDE_NAMES)
 
 MAX_DEPTH = 8
 SCAN_STATE_SCHEMA_VERSION = 2
@@ -112,10 +92,17 @@ class BaselinePrecondition:
     generation_id: str | None
 
 
-def should_prune(name: str) -> bool:
-    """Return whether a directory name is outside the documentation scan."""
+def should_prune(
+    name: str,
+    relative_path: str | None = None,
+    *,
+    config: proj_doc_config.ProjectDocConfig | None = None,
+) -> bool:
+    """Return whether a directory name or relative path is outside the documentation scan."""
 
-    return name.casefold() in _EXCLUDE_NAMES_CASEFOLD or name.startswith(".")
+    return proj_doc_config.should_exclude_directory(
+        name, relative_path, config=config
+    )
 
 
 def _now_iso() -> str:
@@ -424,6 +411,11 @@ def _scan_tree_once(
     """Return one complete safe snapshot plus skipped/unknown subtree reports."""
 
     resolved_root = _resolved_root(root)
+    try:
+        project_config = proj_doc_config.load_project_config(resolved_root)
+    except proj_doc_config.ConfigError as exc:
+        raise ScanError(str(exc)) from exc
+    effective_max_depth = min(project_config.scan.max_depth, MAX_DEPTH)
     directories: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     unknown_scopes: list[dict[str, str]] = []
@@ -521,7 +513,14 @@ def _scan_tree_once(
         for entry in entries:
             is_directory, _, _ = _entry_directory_details(entry)
             if is_directory:
-                if should_prune(entry.name):
+                child_rel_candidate = (
+                    f"{relative}/{entry.name}" if relative else entry.name
+                )
+                if should_prune(
+                    entry.name,
+                    child_rel_candidate,
+                    config=project_config,
+                ):
                     continue
                 child_names.append(entry.name)
                 child_relative, child_path, skipped_record = inspect_child(
@@ -595,7 +594,7 @@ def _scan_tree_once(
                 scope="descendants",
             )
             return
-        if depth >= MAX_DEPTH:
+        if depth >= effective_max_depth:
             if child_names:
                 _add_unknown_scope(
                     unknown_scopes,

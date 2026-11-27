@@ -9,6 +9,7 @@ Filesystem changes require either ``--apply`` (quarantine only) or
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import copy
 import ctypes
 import errno
@@ -27,6 +28,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Sequence
 
 import claude_doc_index
+import proj_doc_config
 import project_docs_contract as contract
 
 AUTO_MARKER = "<!-- AUTO-GENERATED v3.0: folder-doc START -->"
@@ -67,28 +69,7 @@ def directory_fsync_degraded() -> tuple[str, ...]:
 
     return tuple(_DEGRADED_DIRECTORY_FSYNC)
 
-_SOURCE_EXCLUSIONS = frozenset(
-    {
-        ".git",
-        ".svn",
-        ".venv",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        "node_modules",
-        ".lingma",
-        ".deepseek",
-        ".vscode",
-        ".idea",
-        ".settings",
-        ".dsh",
-        "Debug",
-        "test_reports",
-        "project_docs",
-        "sub_plan",
-        ".hypothesis",
-    }
-)
+_SOURCE_EXCLUSIONS = proj_doc_config.DEFAULT_EXCLUDE_NAMES
 _SOURCE_EXCLUSIONS_FOLDED = frozenset(name.casefold() for name in _SOURCE_EXCLUSIONS)
 _RECEIPT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -142,6 +123,41 @@ class SourceInventory:
     boundaries: set[str]
     unknown_scopes: tuple[dict[str, str], ...] = ()
     frozen: bool = False
+    folded_directories: dict[str, str] = field(init=False, repr=False)
+    sorted_boundary_parts: tuple[tuple[str, tuple[str, ...]], ...] = field(
+        init=False, repr=False
+    )
+    sorted_unknown_scopes: tuple[tuple[str, str, str, tuple[str, ...]], ...] = field(
+        init=False, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        self.folded_directories = {path.casefold(): path for path in self.directories}
+        self.sorted_boundary_parts = tuple(
+            (
+                boundary,
+                tuple(part.casefold() for part in PurePosixPath(boundary).parts),
+            )
+            for boundary in sorted(self.boundaries)
+        )
+        scopes: list[tuple[str, str, str, tuple[str, ...]]] = []
+        for scope in sorted(
+            self.unknown_scopes,
+            key=lambda item: (
+                str(item.get("path", "")).casefold(),
+                str(item.get("scope", "")),
+            ),
+        ):
+            path = scope.get("path")
+            scope_kind = scope.get("scope")
+            reason = scope.get("reason")
+            if not isinstance(path, str) or not isinstance(scope_kind, str):
+                continue
+            scope_parts = tuple(part.casefold() for part in PurePosixPath(path).parts)
+            scopes.append(
+                (path, scope_kind, str(reason or "unknown"), scope_parts)
+            )
+        self.sorted_unknown_scopes = tuple(scopes)
 
 
 @dataclass
@@ -251,18 +267,19 @@ def _is_link_or_junction(path: Path) -> bool:
     """Recognize symbolic links and Windows junction/reparse directory links."""
 
     try:
-        if path.is_symlink():
-            return True
-        path_is_junction = getattr(path, "is_junction", None)
-        if path_is_junction is not None and path_is_junction():
-            return True
-        os_is_junction = getattr(os.path, "isjunction", None)
-        return bool(os_is_junction is not None and os_is_junction(os.fspath(path)))
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
     except OSError as exc:
         raise Phase4Refusal(
             "untrusted-path",
             f"cannot inspect link or junction state for {path}: {exc}",
         ) from exc
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attributes = getattr(info, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attributes & reparse_flag)
 
 
 def _lexists(path: Path) -> bool:
@@ -5395,6 +5412,11 @@ def _should_prune_source(name: str) -> bool:
 def _discover_source_directories(root: Path, docs_root: Path) -> SourceInventory:
     """Walk source directories, pruning descendants of non-root boundaries."""
 
+    try:
+        project_config = proj_doc_config.load_project_config(root)
+    except proj_doc_config.ConfigError as exc:
+        raise Phase4Refusal("config-invalid", str(exc)) from exc
+
     directories: set[str] = set()
     boundaries: set[str] = set()
     casefold_paths: dict[str, str] = {}
@@ -5453,7 +5475,10 @@ def _discover_source_directories(root: Path, docs_root: Path) -> SourceInventory
         safe_children: list[str] = []
         for dirname in sorted(dirnames):
             child = current / dirname
-            if _should_prune_source(dirname):
+            child_rel = dirname if relative == "." else f"{relative}/{dirname}"
+            if proj_doc_config.should_exclude_directory(
+                dirname, child_rel, config=project_config
+            ):
                 continue
             try:
                 resolved_child = child.resolve(strict=True)
@@ -5488,14 +5513,29 @@ def _discover_source_directories(root: Path, docs_root: Path) -> SourceInventory
     return SourceInventory(directories=directories, boundaries=boundaries)
 
 
-def _boundary_ancestor(source_relative: str, boundaries: set[str]) -> str | None:
+def _boundary_ancestor(
+    source_relative: str,
+    boundaries: set[str],
+    *,
+    sorted_boundary_parts: tuple[tuple[str, tuple[str, ...]], ...] | None = None,
+) -> str | None:
+    if not boundaries:
+        return None
     source_parts = tuple(
         part.casefold() for part in PurePosixPath(source_relative).parts
     )
-    for boundary in sorted(boundaries):
-        boundary_parts = tuple(
-            part.casefold() for part in PurePosixPath(boundary).parts
+    items = (
+        sorted_boundary_parts
+        if sorted_boundary_parts is not None
+        else tuple(
+            (
+                boundary,
+                tuple(part.casefold() for part in PurePosixPath(boundary).parts),
+            )
+            for boundary in sorted(boundaries)
         )
+    )
+    for boundary, boundary_parts in items:
         if (
             len(source_parts) > len(boundary_parts)
             and source_parts[: len(boundary_parts)] == boundary_parts
@@ -5507,10 +5547,28 @@ def _boundary_ancestor(source_relative: str, boundaries: set[str]) -> str | None
 def _unknown_scope_detail(
     source_relative: str,
     scopes: tuple[dict[str, str], ...],
+    *,
+    sorted_scopes: tuple[tuple[str, str, str, tuple[str, ...]], ...] | None = None,
 ) -> str | None:
+    if not scopes and not sorted_scopes:
+        return None
     source_parts = tuple(
         part.casefold() for part in PurePosixPath(source_relative).parts
     )
+    if sorted_scopes is not None:
+        for path, scope_kind, reason, scope_parts in sorted_scopes:
+            same_or_below = source_parts[: len(scope_parts)] == scope_parts
+            applies = same_or_below and (
+                scope_kind == "subtree"
+                or (
+                    scope_kind == "descendants"
+                    and len(source_parts) > len(scope_parts)
+                )
+            )
+            if applies:
+                return f"{path} ({reason}; {scope_kind})"
+        return None
+
     for scope in sorted(
         scopes,
         key=lambda item: (
@@ -5541,17 +5599,26 @@ def _source_path_state(
 ) -> tuple[str, str | None]:
     """Return ``present``, ``missing``, ``boundary``, or ``untrusted``."""
 
-    boundary = _boundary_ancestor(source_relative, inventory.boundaries)
+    boundary = _boundary_ancestor(
+        source_relative,
+        inventory.boundaries,
+        sorted_boundary_parts=inventory.sorted_boundary_parts,
+    )
     if boundary is not None:
         return "boundary", boundary
 
-    unknown = _unknown_scope_detail(source_relative, inventory.unknown_scopes)
+    unknown = _unknown_scope_detail(
+        source_relative,
+        inventory.unknown_scopes,
+        sorted_scopes=inventory.sorted_unknown_scopes,
+    )
     if unknown is not None:
         return "untrusted", f"source path is inside an unknown scan scope: {unknown}"
 
-    folded_inventory = {path.casefold(): path for path in inventory.directories}
-    if source_relative.casefold() in folded_inventory:
-        return "present", folded_inventory[source_relative.casefold()]
+    folded_target = source_relative.casefold()
+    matched_present = inventory.folded_directories.get(folded_target)
+    if matched_present is not None:
+        return "present", matched_present
     if inventory.frozen:
         return "missing", None
 
@@ -5587,7 +5654,11 @@ def _build_inbound_sources(
 ) -> tuple[dict[str, set[str]], list[dict[str, str]]]:
     inbound: dict[str, set[str]] = {path: set() for path in active_paths}
     invalid_links: list[dict[str, str]] = []
-    for source_relative in sorted(active_paths):
+    sorted_paths = sorted(active_paths)
+
+    def _scan_one(
+        source_relative: str,
+    ) -> tuple[str, list[str], list[dict[str, str]]]:
         try:
             safe_source = contract.resolve_manifest_document(
                 docs_root,
@@ -5605,9 +5676,11 @@ def _build_inbound_sources(
                 "active-document-unreadable",
                 f"active document cannot be read: {source_relative}: {exc}",
             ) from exc
+        targets: list[str] = []
+        invalids: list[dict[str, str]] = []
         for link in links:
             if link.disposition is contract.LinkDisposition.INVALID:
-                invalid_links.append(
+                invalids.append(
                     {
                         "source": source_relative,
                         "target": link.raw_target,
@@ -5620,6 +5693,19 @@ def _build_inbound_sources(
             target = link.project_relative_path
             if _is_quarantine_relative(target) or target == source_relative:
                 continue
+            targets.append(target)
+        return source_relative, targets, invalids
+
+    if len(sorted_paths) > 1:
+        max_workers = min(32, (os.cpu_count() or 4) * 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            results = list(executor.map(_scan_one, sorted_paths))
+    else:
+        results = [_scan_one(path) for path in sorted_paths]
+
+    for source_relative, targets, invalids in results:
+        invalid_links.extend(invalids)
+        for target in targets:
             inbound.setdefault(target, set()).add(source_relative)
     return inbound, invalid_links
 
@@ -5677,6 +5763,7 @@ def _analyze_loaded_snapshot(
     manifest_sha256: str,
     *,
     source_inventory: SourceInventory | None = None,
+    precomputed_links: tuple[dict[str, set[str]], list[dict[str, str]]] | None = None,
 ) -> Analysis:
     """Analyze one already validated document/manifest snapshot."""
 
@@ -5716,7 +5803,17 @@ def _analyze_loaded_snapshot(
             "source-inventory-invalid",
             "source inventory override must be a SourceInventory",
         )
-    inbound_sources, invalid_links = _build_inbound_sources(active_paths, docs_root)
+    if precomputed_links is not None:
+        raw_inbound, raw_invalid = precomputed_links
+        inbound_sources = {
+            path: set(raw_inbound.get(path, ())) for path in active_paths
+        }
+        for target_path, sources in raw_inbound.items():
+            if target_path not in inbound_sources:
+                inbound_sources[target_path] = set(sources)
+        invalid_links = list(raw_invalid)
+    else:
+        inbound_sources, invalid_links = _build_inbound_sources(active_paths, docs_root)
 
     generation_value = manifest.get("generation_id")
     generation = (
@@ -5866,6 +5963,8 @@ def analyze_snapshot(
     manifest_value: dict[str, Any],
     *,
     source_inventory: SourceInventory | None = None,
+    precomputed_links: tuple[dict[str, set[str]], list[dict[str, str]]] | None = None,
+    preverified_manifest: bool = False,
 ) -> Analysis:
     """Analyze a staged v2 snapshot against one trusted source inventory.
 
@@ -5899,10 +5998,11 @@ def analyze_snapshot(
     _validate_existing_quarantine(docs_root)
 
     manifest = dict(manifest_value)
-    try:
-        contract.validate_manifest_v2(manifest, docs_root, verify_files=True)
-    except contract.ProjectDocsContractError as exc:
-        raise Phase4Refusal("manifest-invalid", str(exc)) from exc
+    if not preverified_manifest:
+        try:
+            contract.validate_manifest_v2(manifest, docs_root, verify_files=True)
+        except contract.ProjectDocsContractError as exc:
+            raise Phase4Refusal("manifest-invalid", str(exc)) from exc
     manifest_sha256 = contract.sha256_bytes(
         contract.stable_json_dumps(manifest).encode("utf-8")
     )
@@ -5913,6 +6013,7 @@ def analyze_snapshot(
         [],
         manifest_sha256,
         source_inventory=source_inventory,
+        precomputed_links=precomputed_links,
     )
 
 

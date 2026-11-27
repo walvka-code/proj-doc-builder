@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import os
 import re
 import sys
@@ -19,6 +20,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Sequence
 from urllib.parse import unquote
 
+import proj_doc_config
 from project_docs_contract import (
     LinkDisposition,
     PathValidationError,
@@ -59,28 +61,7 @@ BANNED_WORDS = [
 STATUS_ICONS = ("✅", "🔶", "⬜")
 # Kept for callers that imported this historical module-level constant.
 PY_EXTENSIONS = {".py", ".pyx", ".pyi"}
-EXCLUDED_SOURCE_DIRS = {
-    ".git",
-    ".svn",
-    ".venv",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".hypothesis",
-    "node_modules",
-    ".lingma",
-    ".deepseek",
-    ".vscode",
-    ".idea",
-    ".settings",
-    ".dsh",
-    "Debug",
-    "test_reports",
-    "_extract",
-    "target",
-    "project_docs",
-    "sub_plan",
-}
+EXCLUDED_SOURCE_DIRS = set(proj_doc_config.DEFAULT_EXCLUDE_NAMES)
 CRITICAL_CHECK_IDS = frozenset({1, 4, 5, 8, 9})
 
 _TABLE_SEPARATOR_RE = re.compile(r"^:?-{3,}:?$")
@@ -104,6 +85,7 @@ class _ValidationContext:
     source_subdirs: tuple[str, ...] | None
     profile: str
     profile_mismatch: str | None = None
+    virtual_source: bool = False
 
 
 @dataclass(frozen=True)
@@ -377,10 +359,18 @@ def _resolve_source_directory(
 
 
 def _source_inventory(
-    source_dir: Path, project_root: Path
+    source_dir: Path,
+    project_root: Path,
+    *,
+    config: proj_doc_config.ProjectDocConfig | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     files: list[str] = []
     subdirs: list[str] = []
+    effective_config = (
+        config
+        if config is not None
+        else proj_doc_config.load_project_config(project_root)
+    )
     try:
         entries = sorted(source_dir.iterdir(), key=lambda item: item.name)
     except OSError as exc:
@@ -400,8 +390,14 @@ def _source_inventory(
             if source_dir == project_root and name.casefold() == "claude.md":
                 continue
             files.append(name)
-        elif resolved.is_dir() and name not in EXCLUDED_SOURCE_DIRS:
-            subdirs.append(name)
+        elif resolved.is_dir():
+            rel_posix = resolved.relative_to(project_root).as_posix()
+            if name not in EXCLUDED_SOURCE_DIRS and not proj_doc_config.should_exclude_directory(
+                name,
+                rel_posix,
+                config=effective_config,
+            ):
+                subdirs.append(name)
     return tuple(files), tuple(subdirs)
 
 
@@ -447,6 +443,29 @@ def _select_profile(
     return profile, mismatch
 
 
+def _resolve_virtual_source_directory(
+    source_dir: str | os.PathLike[str],
+    project_root: Path,
+    docs_root: Path,
+) -> Path:
+    raw = os.fspath(source_dir)
+    if not raw or "\0" in raw:
+        raise PathValidationError("源目录为空或包含 NUL 字节")
+    supplied = Path(raw)
+    if supplied.is_absolute():
+        candidate = Path(os.path.normpath(str(supplied)))
+    else:
+        portable = PurePosixPath(raw.replace("\\", "/"))
+        if portable.parts and portable.parts[0] == project_root.name:
+            portable = PurePosixPath(*portable.parts[1:])
+        candidate = Path(os.path.normpath(str(project_root.joinpath(*portable.parts))))
+    if not _is_below(candidate, project_root):
+        raise PathValidationError(f"源目录越过项目根目录: {raw}")
+    if _is_below(candidate, docs_root):
+        raise PathValidationError(f"源目录不能位于 project_docs 内: {raw}")
+    return candidate
+
+
 def _build_context(
     doc_path: str | os.PathLike[str],
     source_dir: str | os.PathLike[str] | None,
@@ -454,6 +473,7 @@ def _build_context(
     profile: str,
     project_docs_dir: str | os.PathLike[str] | None,
     project_root: str | os.PathLike[str] | None,
+    source_inventory: tuple[Sequence[str], Sequence[str]] | None = None,
 ) -> tuple[_ValidationContext, str]:
     resolved_doc, docs_root, relative_doc = _resolve_document(
         doc_path, project_docs_dir
@@ -471,7 +491,19 @@ def _build_context(
     resolved_source: Path | None = None
     source_files: tuple[str, ...] | None = None
     source_subdirs: tuple[str, ...] | None = None
-    if source_dir is not None:
+    virtual_source = False
+    if source_inventory is not None:
+        if source_dir is None:
+            raise PathValidationError("提供 source_inventory 时必须同时提供 source_dir")
+        resolved_source = _resolve_virtual_source_directory(
+            source_dir,
+            resolved_project_root,
+            docs_root,
+        )
+        source_files = tuple(sorted(str(name) for name in source_inventory[0]))
+        source_subdirs = tuple(sorted(str(name) for name in source_inventory[1]))
+        virtual_source = True
+    elif source_dir is not None:
         resolved_source = _resolve_source_directory(
             source_dir,
             resolved_project_root,
@@ -499,6 +531,7 @@ def _build_context(
             source_subdirs=source_subdirs,
             profile=selected_profile,
             profile_mismatch=mismatch,
+            virtual_source=virtual_source,
         ),
         content,
     )
@@ -556,6 +589,15 @@ def _decode_source_link_target(target: str, context: _ValidationContext) -> Path
         or PureWindowsPath(decoded).drive
     ):
         raise PathValidationError("文件链接不是安全的项目内相对路径")
+    if context.virtual_source:
+        resolved = Path(
+            os.path.normpath(
+                str(context.doc_path.parent.joinpath(*PurePosixPath(decoded).parts))
+            )
+        )
+        if not _is_below(resolved, context.project_root):
+            raise PathValidationError("文件链接目标越过项目根目录")
+        return resolved
     try:
         resolved = context.doc_path.parent.joinpath(
             *PurePosixPath(decoded).parts
@@ -574,12 +616,20 @@ def _validate_file_row_links(
     if context.source_dir is None:
         return []
     issues: list[str] = []
+    known_files = set(context.source_files or ())
     for item in rows:
         if item.link_target is None:
             continue
         try:
             actual_target = _decode_source_link_target(item.link_target, context)
-            expected_target = (context.source_dir / item.name).resolve(strict=True)
+            if context.virtual_source:
+                if item.name not in known_files:
+                    raise PathValidationError("文件链接目标不存在或不可解析")
+                expected_target = Path(
+                    os.path.normpath(str(context.source_dir / item.name))
+                )
+            else:
+                expected_target = (context.source_dir / item.name).resolve(strict=True)
         except (OSError, ProjectDocsContractError, ValueError) as exc:
             issues.append(f"文件 {item.name!r} 的链接无效: {exc}")
             continue
@@ -841,12 +891,18 @@ def check_5_status(
     return True, f"状态与 {profile} profile 一致: {icon}"
 
 
-def _extract_ast_symbols(source_file: Path) -> set[str]:
+@functools.lru_cache(maxsize=2048)
+def _extract_ast_symbols_cached(
+    path_str: str,
+    mtime_ns: int,
+    size: int,
+) -> frozenset[str]:
+    del mtime_ns, size
     try:
-        source_code = source_file.read_text(encoding="utf-8")
-        tree = ast.parse(source_code, filename=str(source_file))
+        source_code = Path(path_str).read_text(encoding="utf-8")
+        tree = ast.parse(source_code, filename=path_str)
     except Exception:
-        return set()
+        return frozenset()
     symbols: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -858,7 +914,15 @@ def _extract_ast_symbols(source_file: Path) -> set[str]:
         elif isinstance(node, ast.AnnAssign):
             if isinstance(node.target, ast.Name):
                 symbols.add(node.target.id)
-    return symbols
+    return frozenset(symbols)
+
+
+def _extract_ast_symbols(source_file: Path) -> set[str]:
+    try:
+        st = source_file.stat()
+    except OSError:
+        return set()
+    return set(_extract_ast_symbols_cached(str(source_file), st.st_mtime_ns, st.st_size))
 
 
 def check_6_symbol_table(
@@ -899,19 +963,23 @@ def check_6_symbol_table(
             loc = _unwrap_formatting(row.cells[2])
             file_part = loc.split(":")[0].strip()
             if file_part.endswith(".py"):
-                source_file = context.source_dir / file_part
-                if source_file.is_file():
-                    ast_symbols = _extract_ast_symbols(source_file)
-                    clean_name = label.split("(")[0].strip()
-                    root_name = clean_name.split(".")[0].strip()
-                    if (
-                        ast_symbols
-                        and clean_name not in ast_symbols
-                        and root_name not in ast_symbols
-                    ):
-                        issues.append(f"符号 {label!r} 未在 {file_part} 的 AST 定义中找到")
+                if context.virtual_source:
+                    if file_part not in (context.source_files or ()):
+                        issues.append(f"关键符号定义位置文件 {file_part!r} 在源目录中不存在")
                 else:
-                    issues.append(f"关键符号定义位置文件 {file_part!r} 在源目录中不存在")
+                    source_file = context.source_dir / file_part
+                    if source_file.is_file():
+                        ast_symbols = _extract_ast_symbols(source_file)
+                        clean_name = label.split("(")[0].strip()
+                        root_name = clean_name.split(".")[0].strip()
+                        if (
+                            ast_symbols
+                            and clean_name not in ast_symbols
+                            and root_name not in ast_symbols
+                        ):
+                            issues.append(f"符号 {label!r} 未在 {file_part} 的 AST 定义中找到")
+                    else:
+                        issues.append(f"关键符号定义位置文件 {file_part!r} 在源目录中不存在")
 
     if issues:
         return False, "; ".join(issues)
@@ -1117,6 +1185,7 @@ def validate_doc(
     profile: str = PROFILE_AUTO,
     project_docs_dir: str | os.PathLike[str] | None = None,
     project_root: str | os.PathLike[str] | None = None,
+    source_inventory: tuple[Sequence[str], Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Run all checks and always return the same complete result structure."""
 
@@ -1127,6 +1196,7 @@ def validate_doc(
             profile=profile,
             project_docs_dir=project_docs_dir,
             project_root=project_root,
+            source_inventory=source_inventory,
         )
     except FileNotFoundError:
         return _critical_result(

@@ -52,6 +52,7 @@ allowed-tools:
 
 | 工具 | 职责 |
 |---|---|
+| `<skill-dir>/tools/proj_doc_config.py` | 统一加载项目根目录可选 `.projdoc.toml`（扫描排除规则、CLAUDE 索引预算/折叠、发布历史保留上限） |
 | `<skill-dir>/tools/project_docs_contract.py` | 路径、UTF-8、严格 JSON、链接、manifest、锁和原子写的唯一契约 |
 | `<skill-dir>/tools/scan_dirs.py` | 内容哈希目录快照；生成 candidate，不提前推进 committed baseline |
 | `<skill-dir>/tools/compute_link.py` | 计算或验证单个/批量相对文档链接 |

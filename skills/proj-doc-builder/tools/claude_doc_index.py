@@ -20,6 +20,12 @@ from project_docs_contract import (
     read_utf8,
     stable_json_dumps,
 )
+from proj_doc_config import (
+    DEFAULT_CLAUDE_COLLAPSE_THRESHOLD,
+    DEFAULT_CLAUDE_MAX_BYTES,
+    DEFAULT_CLAUDE_MAX_DEPTH,
+    load_project_config,
+)
 
 MARKER_VERSION = "v3.0"
 DOC_TREE_SECTION = "doc-tree-instruction"
@@ -150,33 +156,170 @@ def _sorted_children(node: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     )
 
 
+def _count_descendant_docs(node: Mapping[str, Any]) -> int:
+    total = 0
+    for child in node.get("children", {}).values():
+        if child.get("entry") is not None:
+            total += 1
+        total += _count_descendant_docs(child)
+    return total
+
+
+def _tree_max_depth(node: Mapping[str, Any], current: int = 0) -> int:
+    children = node.get("children", {})
+    if not children:
+        return current
+    return max(_tree_max_depth(child, current + 1) for child in children.values())
+
+
+def _collapse_summary(node: Mapping[str, Any], rel_path: str) -> str:
+    direct = len(node.get("children", {}))
+    total_docs = _count_descendant_docs(node)
+    doc_hint = f"project_docs/{rel_path}.md" if rel_path else "project_docs/index.md"
+    if total_docs > direct:
+        return f"... (已折叠 {direct} 个子目录 / 共 {total_docs} 份文档，详见 {doc_hint})"
+    return f"... (已折叠 {direct} 个子目录，详见 {doc_hint})"
+
+
 def _render_children(
     node: Mapping[str, Any],
     *,
     prefix: str,
     output: list[str],
+    depth: int = 1,
+    rel_prefix: str = "",
+    max_depth: int = 0,
+    collapse_nodes: frozenset[str] = frozenset(),
 ) -> None:
     children = _sorted_children(node)
     for index, child in enumerate(children):
         last = index == len(children) - 1
+        child_name = str(child["name"])
+        child_rel = f"{rel_prefix}/{child_name}" if rel_prefix else child_name
         output.append(prefix + ("└── " if last else "├── ") + _node_label(child))
+        grandchildren = child.get("children", {})
+        if not grandchildren:
+            continue
+        child_prefix = prefix + ("    " if last else "│   ")
+        if (max_depth > 0 and depth >= max_depth) or (
+            child_rel.casefold() in collapse_nodes
+        ):
+            output.append(child_prefix + "└── " + _collapse_summary(child, child_rel))
+            continue
         _render_children(
             child,
-            prefix=prefix + ("    " if last else "│   "),
+            prefix=child_prefix,
             output=output,
+            depth=depth + 1,
+            rel_prefix=child_rel,
+            max_depth=max_depth,
+            collapse_nodes=collapse_nodes,
         )
 
 
-def render_document_tree(manifest: Mapping[str, Any]) -> str:
-    """将 manifest 的每个文档渲染为唯一、完整的树节点。"""
+def _collect_large_branches(
+    node: Mapping[str, Any],
+    *,
+    threshold: int,
+    rel_prefix: str = "",
+    result: set[str] | None = None,
+) -> set[str]:
+    if result is None:
+        result = set()
+    for child in node.get("children", {}).values():
+        child_name = str(child["name"])
+        child_rel = f"{rel_prefix}/{child_name}" if rel_prefix else child_name
+        grandchildren = child.get("children", {})
+        if len(grandchildren) >= threshold:
+            result.add(child_rel.casefold())
+        elif grandchildren:
+            _collect_large_branches(
+                child, threshold=threshold, rel_prefix=child_rel, result=result
+            )
+    return result
 
-    tree = _manifest_tree(manifest)
+
+def _render_tree_lines(
+    tree: Mapping[str, Any],
+    *,
+    max_depth: int = 0,
+    collapse_nodes: frozenset[str] = frozenset(),
+) -> str:
     lines = ["project_docs/"]
-    _render_children(tree, prefix="", output=lines)
+    _render_children(
+        tree,
+        prefix="",
+        output=lines,
+        depth=1,
+        rel_prefix="",
+        max_depth=max_depth,
+        collapse_nodes=collapse_nodes,
+    )
     return "\n".join(lines)
 
 
-def render_doc_tree_section(manifest: Mapping[str, Any]) -> str:
+def render_document_tree(
+    manifest: Mapping[str, Any],
+    *,
+    max_bytes: int = 0,
+    max_depth: int = 0,
+    collapse_threshold: int = DEFAULT_CLAUDE_COLLAPSE_THRESHOLD,
+) -> str:
+    """将 manifest 的文档渲染为确定性树；超过 ``max_bytes`` 预算时自动折叠/裁剪。"""
+
+    tree = _manifest_tree(manifest)
+    rendered = _render_tree_lines(tree, max_depth=max_depth)
+    if max_bytes <= 0 or len(rendered.encode("utf-8")) <= max_bytes:
+        return rendered
+
+    # Stage 1: fold wide homogeneous branches first while preserving top-level structure.
+    collapse_nodes = frozenset(
+        _collect_large_branches(tree, threshold=max(2, collapse_threshold))
+    )
+    if collapse_nodes:
+        rendered = _render_tree_lines(
+            tree, max_depth=max_depth, collapse_nodes=collapse_nodes
+        )
+        if len(rendered.encode("utf-8")) <= max_bytes:
+            return rendered
+
+    # Stage 2: progressively tighten depth until the tree fits within max_bytes.
+    deepest = _tree_max_depth(tree)
+    upper_depth = min(deepest, max_depth) if max_depth > 0 else deepest
+    for depth_cap in range(max(1, upper_depth - 1), 0, -1):
+        rendered = _render_tree_lines(
+            tree, max_depth=depth_cap, collapse_nodes=collapse_nodes
+        )
+        if len(rendered.encode("utf-8")) <= max_bytes:
+            return rendered
+
+    # Stage 3: hard cap at top-level lines if even depth=1 exceeds max_bytes.
+    lines = rendered.splitlines()
+    kept = [lines[0]]
+    used = len(lines[0].encode("utf-8"))
+    omitted = 0
+    footer_reserve = 128
+    for line in lines[1:]:
+        line_bytes = len(line.encode("utf-8")) + 1
+        if used + line_bytes + footer_reserve <= max_bytes:
+            kept.append(line)
+            used += line_bytes
+        else:
+            omitted += 1
+    if omitted:
+        kept.append(
+            f"└── ... (其余 {omitted} 项超出 {max_bytes} B 预算已省略，请用 load_docs.py 按需查看)"
+        )
+    return "\n".join(kept)
+
+
+def render_doc_tree_section(
+    manifest: Mapping[str, Any],
+    *,
+    max_bytes: int = DEFAULT_CLAUDE_MAX_BYTES,
+    max_depth: int = DEFAULT_CLAUDE_MAX_DEPTH,
+    collapse_threshold: int = DEFAULT_CLAUDE_COLLAPSE_THRESHOLD,
+) -> str:
     last_synced = manifest.get("last_synced")
     if not isinstance(last_synced, str) or not last_synced:
         raise ManifestValidationError("manifest last_synced must be non-empty text")
@@ -188,7 +331,12 @@ def render_doc_tree_section(manifest: Mapping[str, Any]) -> str:
     if not isinstance(producer_name, str) or not isinstance(producer_version, str):
         raise ManifestValidationError("manifest producer name/version must be text")
 
-    tree = render_document_tree(manifest)
+    tree = render_document_tree(
+        manifest,
+        max_bytes=max_bytes,
+        max_depth=max_depth,
+        collapse_threshold=collapse_threshold,
+    )
     return "\n".join(
         [
             section_start(DOC_TREE_SECTION),
@@ -218,13 +366,25 @@ def render_doc_tree_section(manifest: Mapping[str, Any]) -> str:
     )
 
 
-def replace_doc_tree_section(content: str, manifest: Mapping[str, Any]) -> str:
+def replace_doc_tree_section(
+    content: str,
+    manifest: Mapping[str, Any],
+    *,
+    max_bytes: int = DEFAULT_CLAUDE_MAX_BYTES,
+    max_depth: int = DEFAULT_CLAUDE_MAX_DEPTH,
+    collapse_threshold: int = DEFAULT_CLAUDE_COLLAPSE_THRESHOLD,
+) -> str:
     """只替换 doc-tree 区块，保留其他 CLAUDE 内容逐字不变。"""
 
     positions = validate_required_sections(content)
     start_pos, _, _, end_after = positions[DOC_TREE_SECTION]
     newline = "\r\n" if "\r\n" in content else "\n"
-    rendered = render_doc_tree_section(manifest).replace("\n", newline)
+    rendered = render_doc_tree_section(
+        manifest,
+        max_bytes=max_bytes,
+        max_depth=max_depth,
+        collapse_threshold=collapse_threshold,
+    ).replace("\n", newline)
     return content[:start_pos] + rendered + content[end_after:]
 
 
@@ -234,14 +394,29 @@ def update_claude_doc_index(
     *,
     apply: bool = False,
     lock_timeout: float = 10.0,
+    max_bytes: int | None = None,
+    max_depth: int | None = None,
+    collapse_threshold: int | None = None,
 ) -> dict[str, Any]:
     """生成候选 CLAUDE 内容；显式 apply 在根锁内重新读取后发布。"""
 
     path = Path(claude_path).resolve(strict=True)
+    cfg = load_project_config(path.parent).claude_index
+    effective_max_bytes = cfg.max_bytes if max_bytes is None else max_bytes
+    effective_max_depth = cfg.max_depth if max_depth is None else max_depth
+    effective_collapse = (
+        cfg.collapse_threshold if collapse_threshold is None else collapse_threshold
+    )
 
     def prepare() -> tuple[str, bool]:
         current = read_utf8(path)
-        candidate = replace_doc_tree_section(current, manifest)
+        candidate = replace_doc_tree_section(
+            current,
+            manifest,
+            max_bytes=effective_max_bytes,
+            max_depth=effective_max_depth,
+            collapse_threshold=effective_collapse,
+        )
         return candidate, candidate != current
 
     if apply:
@@ -259,6 +434,24 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--claude", default="CLAUDE.md", help="根 CLAUDE.md")
     parser.add_argument("--manifest", default="project_docs/_manifest.json")
     parser.add_argument("--project-docs", default="project_docs")
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=None,
+        help="文档树最大字节预算（0=不限，默认读 .projdoc.toml 或 24576）",
+    )
+    parser.add_argument(
+        "--max-depth",
+        type=int,
+        default=None,
+        help="文档树最大展开深度（0=仅按预算裁剪）",
+    )
+    parser.add_argument(
+        "--collapse-threshold",
+        type=int,
+        default=None,
+        help="超预算时优先折叠的子目录数阈值（默认 20）",
+    )
     parser.add_argument("--apply", action="store_true", help="原子写入 CLAUDE.md")
     parser.add_argument("--json", action="store_true", help="stdout 仅输出 JSON")
     return parser
@@ -269,7 +462,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         manifest = load_manifest(args.manifest, docs_root=args.project_docs)
-        result = update_claude_doc_index(args.claude, manifest, apply=args.apply)
+        result = update_claude_doc_index(
+            args.claude,
+            manifest,
+            apply=args.apply,
+            max_bytes=args.max_bytes,
+            max_depth=args.max_depth,
+            collapse_threshold=args.collapse_threshold,
+        )
         output = {
             "ok": True,
             "changed": result["changed"],

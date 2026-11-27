@@ -37,21 +37,36 @@ def discover_documents(project_docs: str | os.PathLike[str]) -> list[tuple[str, 
     ]
 
 
-def check_links(
+def _is_quarantine_relative(relative_path: str) -> bool:
+    parts = PurePosixPath(relative_path).parts
+    return bool(parts) and parts[0].casefold() == ".quarantine"
+
+
+def check_links_with_graph(
     project_docs: str | os.PathLike[str],
-) -> tuple[int, list[dict[str, Any]]]:
-    """检查全部本地文档链接，返回 ``(问题数, 详情)``。"""
+) -> tuple[int, list[dict[str, Any]], dict[str, set[str]], list[dict[str, str]]]:
+    """一次遍历完成链接校验并构建入链图，供下游 ``phase4_exit`` 复用。
+
+    返回 ``(问题数, 问题详情, inbound_sources, invalid_links)``。
+    """
 
     root = resolve_docs_root(project_docs)
     docs = discover_documents(root)
     issues: list[dict[str, Any]] = []
+    inbound: dict[str, set[str]] = {doc_rel: set() for doc_rel, _ in docs}
+    invalid_links: list[dict[str, str]] = []
 
-    def _check_doc(doc_rel: str) -> list[dict[str, Any]]:
+    def _check_doc(
+        doc_rel: str,
+    ) -> tuple[list[dict[str, Any]], list[str], list[dict[str, str]]]:
         doc_issues: list[dict[str, Any]] = []
+        targets: list[str] = []
+        doc_invalid: list[dict[str, str]] = []
         for link in read_markdown_links(doc_rel, root):
             if link.disposition is LinkDisposition.SKIPPED:
                 continue
             if link.disposition is LinkDisposition.INVALID:
+                reason = link.reason or "invalid-local-target"
                 doc_issues.append(
                     {
                         "doc": doc_rel,
@@ -62,30 +77,60 @@ def check_links(
                         "reason": link.reason,
                     }
                 )
-            elif link.exists is False:
-                doc_issues.append(
+                doc_invalid.append(
                     {
-                        "doc": doc_rel,
-                        "text": link.text,
+                        "source": doc_rel,
                         "target": link.raw_target,
-                        "resolved": link.project_relative_path,
-                        "kind": "missing",
-                        "reason": link.reason,
+                        "reason": reason,
                     }
                 )
-        return doc_issues
+            else:
+                if link.exists is False:
+                    doc_issues.append(
+                        {
+                            "doc": doc_rel,
+                            "text": link.text,
+                            "target": link.raw_target,
+                            "resolved": link.project_relative_path,
+                            "kind": "missing",
+                            "reason": link.reason,
+                        }
+                    )
+                if link.is_local_document and link.project_relative_path is not None:
+                    target = link.project_relative_path
+                    if not _is_quarantine_relative(target) and target != doc_rel:
+                        targets.append(target)
+        return doc_issues, targets, doc_invalid
 
     if len(docs) > 1:
         max_workers = min(32, (os.cpu_count() or 4) * 4)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             doc_rels = [doc_rel for doc_rel, _ in docs]
-            for doc_issues in executor.map(_check_doc, doc_rels):
+            for doc_rel, (doc_issues, targets, doc_invalid) in zip(
+                doc_rels, executor.map(_check_doc, doc_rels)
+            ):
                 issues.extend(doc_issues)
+                invalid_links.extend(doc_invalid)
+                for target in targets:
+                    inbound.setdefault(target, set()).add(doc_rel)
     else:
         for doc_rel, _ in docs:
-            issues.extend(_check_doc(doc_rel))
+            doc_issues, targets, doc_invalid = _check_doc(doc_rel)
+            issues.extend(doc_issues)
+            invalid_links.extend(doc_invalid)
+            for target in targets:
+                inbound.setdefault(target, set()).add(doc_rel)
 
-    return len(issues), issues
+    return len(issues), issues, inbound, invalid_links
+
+
+def check_links(
+    project_docs: str | os.PathLike[str],
+) -> tuple[int, list[dict[str, Any]]]:
+    """检查全部本地文档链接，返回 ``(问题数, 详情)``。"""
+
+    issue_count, issues, _, _ = check_links_with_graph(project_docs)
+    return issue_count, issues
 
 
 def _parser() -> argparse.ArgumentParser:
