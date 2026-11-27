@@ -323,3 +323,73 @@ def test_prune_publish_history_respects_config_limit(tmp_path: Path) -> None:
     assert len(remaining) == 2
     assert created[-1].name in remaining
     assert created[-2].name in remaining
+
+
+def test_scan_dirs_mtime_cache_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".projdoc.toml").write_text(
+        "[scan]\nuse_mtime_cache = true\n",
+        encoding="utf-8",
+    )
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    target_file = pkg / "a.py"
+    target_file.write_text("x = 1\n", encoding="utf-8")
+
+    first = scan_dirs.build_candidate_state(tmp_path)
+
+    real_open = os.open
+
+    def guarded_open(path: object, *args: object, **kwargs: object) -> int:
+        if Path(str(path)).name == "a.py":
+            raise AssertionError("mtime cache should avoid reopening unchanged a.py")
+        return real_open(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", guarded_open)
+    second = scan_dirs.build_candidate_state(
+        tmp_path, previous=first, incremental=True
+    )
+    assert "pkg" in second["changes"]["unchanged"]
+    assert second["changes"]["modified"] == []
+
+
+def test_validate_doc_audit_inventory_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (pkg / "b.py").write_text("b = 2\n", encoding="utf-8")
+
+    docs = tmp_path / "project_docs"
+    docs.mkdir()
+    doc_path = docs / "pkg.md"
+    doc_path.write_text(
+        "# pkg\n\n## 文件清单\n\n| 文件 | 说明 |\n|---|---|\n"
+        "| `a.py` | a |\n| `ghost.py` | g |\n",
+        encoding="utf-8",
+    )
+
+    rc = validate_doc.main(["--audit-inventory", str(tmp_path), "--json"])
+    assert rc == validate_doc.EXIT_VALIDATION_FAILED
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["audited_docs"] == 1
+    assert payload["issue_count"] == 1
+    assert payload["issues"][0]["missing"] == ["b.py"]
+    assert payload["issues"][0]["extra"] == ["ghost.py"]
+
+    doc_path.write_text(
+        "# pkg\n\n## 文件清单\n\n| 文件 | 说明 |\n|---|---|\n"
+        "| `a.py` | a |\n| `b.py` | b |\n",
+        encoding="utf-8",
+    )
+    rc_ok = validate_doc.main(["--audit-inventory", str(tmp_path), "--json"])
+    assert rc_ok == validate_doc.EXIT_OK
+    payload_ok = json.loads(capsys.readouterr().out)
+    assert payload_ok["ok"] is True
+    assert payload_ok["issue_count"] == 0
+

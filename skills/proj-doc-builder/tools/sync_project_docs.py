@@ -13,6 +13,7 @@ import argparse
 import base64
 import concurrent.futures
 import copy
+import difflib
 import os
 import posixpath
 import shutil
@@ -155,6 +156,9 @@ class PreparedSync:
     phase4: dict[str, Any]
     warnings: list[Any]
     errors: list[dict[str, str]]
+    project_config: proj_doc_config.ProjectDocConfig = proj_doc_config.DEFAULT_CONFIG
+    current_manifest: dict[str, Any] | None = None
+    marker_originals: dict[str, str] | None = None
 
     @property
     def gates_passed(self) -> bool:
@@ -554,6 +558,14 @@ def _scan_candidate(
     changed = changed or any(
         counts[name] for name in ("new", "modified", "deleted", "unknown")
     )
+    previous_scanner_version = (
+        previous.get("scanner_version") if isinstance(previous, Mapping) else None
+    )
+    scanner_version_changed = (
+        isinstance(previous_scanner_version, str)
+        and previous_scanner_version != scan_dirs.SCANNER_VERSION
+    )
+    changed = changed or scanner_version_changed
     changed = changed or (
         previous is None
         or previous.get("manifest_generation_id") != manifest_generation_id
@@ -561,9 +573,22 @@ def _scan_candidate(
     return previous, candidate, bool(changed)
 
 
-def _strict_document_paths(scan_candidate: Mapping[str, Any]) -> set[str]:
+def _scanner_version_changed(previous_state: Mapping[str, Any] | None) -> bool:
+    if not isinstance(previous_state, Mapping):
+        return False
+    prev_ver = previous_state.get("scanner_version")
+    return isinstance(prev_ver, str) and prev_ver != scan_dirs.SCANNER_VERSION
+
+
+def _strict_document_paths(
+    scan_candidate: Mapping[str, Any],
+    *,
+    previous_state: Mapping[str, Any] | None = None,
+) -> set[str]:
     baseline = scan_candidate.get("baseline", {})
     if not isinstance(baseline, Mapping) or baseline.get("schema_version") != 2:
+        return set()
+    if _scanner_version_changed(previous_state):
         return set()
     changes = scan_candidate.get("changes", {})
     paths: set[str] = set()
@@ -695,12 +720,17 @@ def _validate_documents(
     stage_docs: Path,
     manifest: Mapping[str, Any],
     scan_candidate: Mapping[str, Any],
+    *,
+    project_config: proj_doc_config.ProjectDocConfig | None = None,
+    previous_state: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     entries = [dict(entry) for entry in manifest["files"]]
     by_folded_path = {entry["path"].casefold(): entry for entry in entries}
-    strict_paths = _strict_document_paths(scan_candidate)
+    strict_paths = _strict_document_paths(scan_candidate, previous_state=previous_state)
     blocking: list[dict[str, Any]] = []
     audit_failures: list[dict[str, Any]] = []
+    known_issues: list[dict[str, Any]] = []
+    by_check: dict[str, int] = {str(check_id): 0 for check_id in range(1, 10)}
     skipped_missing_source: list[str] = []
 
     for strict_path in sorted(strict_paths):
@@ -715,12 +745,12 @@ def _validate_documents(
 
     def _validate_one(
         entry: dict[str, Any],
-    ) -> tuple[str, bool, dict[str, Any] | None]:
+    ) -> tuple[str, bool, dict[str, Any] | None, list[dict[str, Any]]]:
         relative = entry["path"]
         source_relative = "" if relative.casefold() == "index.md" else relative[:-3]
         folded_source = source_relative.casefold()
         if folded_source not in virtual_inventories:
-            return relative, True, None
+            return relative, True, None, []
         source_dir = source_snapshot_root.joinpath(
             *PurePosixPath(source_relative).parts
         )
@@ -731,7 +761,9 @@ def _validate_documents(
             project_docs_dir=stage_docs,
             project_root=source_snapshot_root,
             source_inventory=virtual_inventories[folded_source],
+            project_config=project_config,
         )
+        doc_known = list(result.get("known_issues") or [])
         summary = None
         if result["failed"] or result["error_code"] is not None:
             summary = {
@@ -743,7 +775,7 @@ def _validate_documents(
                 "error": result["error"],
                 "failed_checks": _compact_failed_checks(result),
             }
-        return relative, False, summary
+        return relative, False, summary, doc_known
 
     if len(entries) > 1:
         max_workers = min(32, (os.cpu_count() or 4) * 4)
@@ -752,24 +784,34 @@ def _validate_documents(
     else:
         validation_results = [_validate_one(entry) for entry in entries]
 
-    for relative, is_skipped, summary in validation_results:
+    for relative, is_skipped, summary, doc_known in validation_results:
         if is_skipped:
             skipped_missing_source.append(relative)
             continue
+        if doc_known:
+            known_issues.append({"path": relative, "issues": doc_known})
         if summary is not None:
+            for failed_check in summary.get("failed_checks", []):
+                cid = str(failed_check.get("id", ""))
+                if cid in by_check:
+                    by_check[cid] += 1
             audit_failures.append(summary)
             if relative.casefold() in strict_paths:
                 blocking.append(summary)
 
     audit_failures.sort(key=lambda item: item["path"])
     blocking.sort(key=lambda item: item["path"])
+    known_issues.sort(key=lambda item: item["path"])
     skipped_missing_source.sort()
     report = {
         "strict_mode_enabled": bool(strict_paths),
         "strict_paths": sorted(strict_paths),
         "checked": len(entries) - len(skipped_missing_source),
+        "by_check": by_check,
         "audit_failure_count": len(audit_failures),
         "audit_failures": audit_failures,
+        "known_issue_count": sum(len(item["issues"]) for item in known_issues),
+        "known_issues": known_issues,
         "blocking_failure_count": len(blocking),
         "blocking_failures": blocking,
         "skipped_missing_source": skipped_missing_source,
@@ -1011,6 +1053,8 @@ def _build_committed_scan_state(
     candidate: Mapping[str, Any],
     state_path: Path,
     manifest_generation_id: str,
+    *,
+    manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     committed = copy.deepcopy(dict(candidate))
     committed["state_role"] = "committed"
@@ -1020,6 +1064,16 @@ def _build_committed_scan_state(
     committed.pop("candidate_path", None)
     committed["state_path"] = state_path.name
     committed["manifest_generation_id"] = manifest_generation_id
+    if isinstance(manifest, Mapping):
+        files = manifest.get("files")
+        if isinstance(files, list):
+            committed["doc_hash_cache"] = {
+                str(entry["path"]): str(entry["sha256"])
+                for entry in files
+                if isinstance(entry, Mapping)
+                and isinstance(entry.get("path"), str)
+                and isinstance(entry.get("sha256"), str)
+            }
     return scan_dirs.validate_scan_state_v2(committed)
 
 
@@ -2540,6 +2594,7 @@ def _publish(
                 prepared.scan_candidate,
                 prepared.paths.scan_state_path,
                 prepared.manifest["generation_id"],
+                manifest=prepared.manifest,
             )
             if prepared.scan_commit_needed
             else None
@@ -3049,6 +3104,32 @@ def _prepare(
         manifest_generation_id=manifest["generation_id"],
     )
     project_config = proj_doc_config.load_project_config(paths.root)
+    config_warnings = [
+        {
+            "code": "config-warning",
+            "severity": "warning",
+            "message": message,
+        }
+        for message in project_config.warnings
+    ]
+    scanner_warnings: list[dict[str, Any]] = []
+    if _scanner_version_changed(previous_state):
+        prev_ver = (
+            previous_state.get("scanner_version")
+            if isinstance(previous_state, Mapping)
+            else None
+        )
+        scanner_warnings.append(
+            {
+                "code": "scanner-version-changed",
+                "severity": "warning",
+                "message": (
+                    f"scanner version changed ({prev_ver!r} -> {scan_dirs.SCANNER_VERSION!r}); "
+                    "changed fingerprints are treated as needs-audit rather than strict rewrites. "
+                    "Run validate_doc.py --audit-inventory . --json to verify inventory before applying."
+                ),
+            }
+        )
     source_snapshot_root = stage_docs.parent
     virtual_inventories = _extract_virtual_source_inventories(scan_candidate)
     source_inventory = _phase4_source_inventory(scan_candidate)
@@ -3058,6 +3139,8 @@ def _prepare(
         stage_docs,
         manifest,
         scan_candidate,
+        project_config=project_config,
+        previous_state=previous_state,
     )
     broken_count, broken, inbound_links, invalid_links = (
         link_check.check_links_with_graph(stage_docs)
@@ -3134,14 +3217,18 @@ def _prepare(
         validation=validation,
         links=links,
         phase4=phase4,
-        warnings=[*manifest_warnings, *phase4_warnings],
+        warnings=[*config_warnings, *scanner_warnings, *manifest_warnings, *phase4_warnings],
         errors=[*validation_errors, *link_errors, *phase4_errors],
+        project_config=project_config,
+        current_manifest=current_manifest,
+        marker_originals=marker_originals,
     )
 
 
 def _build_worklist_scaffold(prepared: PreparedSync) -> list[dict[str, Any]]:
     docs_root = prepared.paths.docs_root
     directories = prepared.scan_candidate.get("directories", [])
+    project_config = prepared.project_config
     scaffold: list[dict[str, Any]] = []
 
     for item in directories:
@@ -3150,9 +3237,36 @@ def _build_worklist_scaffold(prepared: PreparedSync) -> list[dict[str, Any]]:
         snapshot = item.get("snapshot", {})
         files = snapshot.get("files", [])
         child_dirs = snapshot.get("child_directories", [])
-        is_empty = bool(item.get("is_empty", False))
+        is_boundary = bool(item.get("is_boundary", False))
 
-        recommended_profile = "placeholder" if is_empty else "standard"
+        # Validator-aligned inventory (#4, #5): excludes dot-prefixed entries,
+        # root CLAUDE.md, and configured excluded directories.
+        inventory_files = sorted(
+            str(f.get("name", ""))
+            for f in files
+            if isinstance(f, Mapping)
+            and isinstance(f.get("name"), str)
+            and not str(f["name"]).startswith(".")
+            and not (not path and str(f["name"]).casefold() == "claude.md")
+        )
+        inventory_subdirs: list[str] = []
+        for child in sorted(str(c) for c in child_dirs):
+            if child.startswith(".") or child in validate_doc.EXCLUDED_SOURCE_DIRS:
+                continue
+            child_rel = child if not path else f"{path}/{child}"
+            if proj_doc_config.should_exclude_directory(
+                child,
+                child_rel,
+                config=project_config,
+            ):
+                continue
+            inventory_subdirs.append(child)
+
+        is_placeholder = proj_doc_config.is_placeholder_directory(
+            inventory_files,
+            inventory_subdirs,
+        )
+        recommended_profile = "placeholder" if is_placeholder else "standard"
         doc_relative = "index.md" if not path else f"{path}.md"
         doc_project_path = (
             "project_docs/index.md" if not path else f"project_docs/{path}.md"
@@ -3179,7 +3293,7 @@ def _build_worklist_scaffold(prepared: PreparedSync) -> list[dict[str, Any]]:
                 pass
 
         # Children doc links
-        for child in child_dirs:
+        for child in inventory_subdirs:
             child_subpath = child if not path else f"{path}/{child}"
             child_doc = f"{child_subpath}.md"
             try:
@@ -3223,7 +3337,15 @@ def _build_worklist_scaffold(prepared: PreparedSync) -> list[dict[str, Any]]:
                 "path": path,
                 "change": change,
                 "doc_path": doc_project_path,
+                "is_boundary": is_boundary,
                 "recommended_profile": recommended_profile,
+                "profile_basis": {
+                    "files": len(inventory_files),
+                    "subdirs": len(inventory_subdirs),
+                    "has_init_py": "__init__.py" in inventory_files,
+                },
+                "inventory_files": inventory_files,
+                "inventory_subdirs": inventory_subdirs,
                 "direct_files": direct_files,
                 "direct_subdirectories": list(child_dirs),
                 "precomputed_links": precomputed_links,
@@ -3255,6 +3377,16 @@ def _report_warnings(prepared: PreparedSync) -> list[Any]:
 
 def _report(prepared: PreparedSync, *, apply: bool) -> dict[str, Any]:
     scan = prepared.scan_candidate
+    baseline = scan.get("baseline", {})
+    first_run = not (
+        isinstance(baseline, Mapping) and baseline.get("schema_version") == 2
+    )
+    scanner_changed = _scanner_version_changed(prepared.previous_scan_state)
+    previous_scanner_version = (
+        prepared.previous_scan_state.get("scanner_version")
+        if isinstance(prepared.previous_scan_state, Mapping)
+        else None
+    )
     planned: list[dict[str, str]] = [
         {"kind": "marker", "path": path} for path in sorted(prepared.marker_contents)
     ]
@@ -3265,14 +3397,22 @@ def _report(prepared: PreparedSync, *, apply: bool) -> dict[str, Any]:
     if prepared.scan_commit_needed:
         planned.append({"kind": "scan-state", "path": "project_docs/_scan_state.json"})
 
-    return {
+    report: dict[str, Any] = {
         "schema_version": RESULT_SCHEMA_VERSION,
         "ok": prepared.gates_passed,
         "mode": "apply" if apply else "dry-run",
         "root": prepared.paths.root.as_posix(),
         "run_timestamp": prepared.run_timestamp,
+        "first_run": first_run,
         "scan": {
             "mode": scan["mode"],
+            "first_run": first_run,
+            "scanner_version": scan.get("scanner_version", scan_dirs.SCANNER_VERSION),
+            "scanner_version_changed": scanner_changed,
+            "previous_scanner_version": previous_scanner_version,
+            "needs_audit": (
+                list(scan["changes"].get("modified", [])) if scanner_changed else []
+            ),
             "baseline": copy.deepcopy(scan["baseline"]),
             "candidate_generation_id": scan["candidate_generation_id"],
             "snapshot_fingerprint": scan["snapshot_fingerprint"],
@@ -3331,6 +3471,12 @@ def _report(prepared: PreparedSync, *, apply: bool) -> dict[str, Any]:
             "error": None,
         },
     }
+    if first_run:
+        report["first_run_notice"] = (
+            "本轮为首轮同步（baseline.schema_version != 2），无 strict 阻断；"
+            "建议使用 --full 或 validate_doc.py --audit-inventory . --json 自行确保全部文档质量。"
+        )
+    return report
 
 
 def _create_stage_root(paths: ProjectPaths) -> Path:
@@ -3476,6 +3622,8 @@ def synchronize_project(
     force_full: bool = False,
     lock_timeout: float = 10.0,
     run_timestamp: str | None = None,
+    include_diff: bool = False,
+    scaffold_dump: str | os.PathLike[str] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run all gates and optionally publish the prepared transaction."""
 
@@ -3511,6 +3659,24 @@ def synchronize_project(
         if recovery_gate is not None:
             return recovery_gate
         report = _report(prepared, apply=apply)
+        if include_diff:
+            report["diff"] = build_dry_run_diff(prepared)
+        if scaffold_dump is not None:
+            dump_path = Path(scaffold_dump)
+            if not dump_path.is_absolute():
+                dump_path = (paths.root / dump_path).resolve(strict=False)
+            dump_path.parent.mkdir(parents=True, exist_ok=True)
+            contract.atomic_write_json(
+                dump_path,
+                {
+                    "schema_version": RESULT_SCHEMA_VERSION,
+                    "root": paths.root.as_posix(),
+                    "run_timestamp": prepared.run_timestamp,
+                    "first_run": report["first_run"],
+                    "scaffold": report["scan"]["worklist"]["scaffold"],
+                },
+            )
+            report["scaffold_dump"] = dump_path.as_posix()
         if not prepared.gates_passed:
             report["ok"] = False
             return report, EXIT_GATE_FAILED
@@ -3629,6 +3795,420 @@ def _empty_error_result(mode: str, code: str, message: str) -> dict[str, Any]:
     }
 
 
+_INIT_ARTIFACT_DIR_NAMES = frozenset(
+    {
+        "report",
+        "reports",
+        "result",
+        "results",
+        "report_and_result",
+        "output",
+        "outputs",
+        "build",
+        "dist",
+        "target",
+        "artifacts",
+        "logs",
+        "baselines",
+        "_baselines",
+    }
+)
+_INIT_DATA_SUFFIXES = frozenset({".json", ".md", ".log", ".txt", ".csv", ".jsonl"})
+_INIT_CODE_SUFFIXES = frozenset(
+    {".py", ".c", ".h", ".cpp", ".hpp", ".cc", ".rs", ".js", ".ts", ".tsx", ".go", ".java"}
+)
+
+
+def build_dry_run_summary(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Build a compact summary view of a dry-run report (#2)."""
+
+    scan = report.get("scan") if isinstance(report.get("scan"), Mapping) else {}
+    worklist = scan.get("worklist") if isinstance(scan.get("worklist"), Mapping) else {}
+    scaffold = worklist.get("scaffold") if isinstance(worklist.get("scaffold"), list) else []
+
+    top_level: dict[str, int] = {}
+    two_level: dict[str, int] = {}
+    profiles: dict[str, int] = {"standard": 0, "placeholder": 0}
+    file_buckets: dict[str, int] = {
+        "0": 0,
+        "1": 0,
+        "2-5": 0,
+        "6-20": 0,
+        "21-100": 0,
+        ">100": 0,
+    }
+    largest_dir: dict[str, Any] | None = None
+
+    for item in scaffold:
+        if not isinstance(item, Mapping):
+            continue
+        path = str(item.get("path", ""))
+        parts = PurePosixPath(path).parts if path else ()
+        top_key = parts[0] if parts else "."
+        top_level[top_key] = top_level.get(top_key, 0) + 1
+        if len(parts) >= 2:
+            two_key = f"{parts[0]}/{parts[1]}"
+            two_level[two_key] = two_level.get(two_key, 0) + 1
+        elif len(parts) == 1:
+            two_level[parts[0]] = two_level.get(parts[0], 0) + 1
+
+        prof = str(item.get("recommended_profile", "standard"))
+        profiles[prof] = profiles.get(prof, 0) + 1
+
+        inv_files = item.get("inventory_files")
+        file_count = len(inv_files) if isinstance(inv_files, list) else len(item.get("direct_files") or [])
+        if file_count == 0:
+            file_buckets["0"] += 1
+        elif file_count == 1:
+            file_buckets["1"] += 1
+        elif file_count <= 5:
+            file_buckets["2-5"] += 1
+        elif file_count <= 20:
+            file_buckets["6-20"] += 1
+        elif file_count <= 100:
+            file_buckets["21-100"] += 1
+        else:
+            file_buckets[">100"] += 1
+
+        if largest_dir is None or file_count > largest_dir["direct_files"]:
+            largest_dir = {"path": path or ".", "direct_files": file_count}
+
+    top_level_sorted = dict(sorted(top_level.items(), key=lambda kv: (-kv[1], kv[0])))
+    top_12 = [
+        {"path": k, "directories": v}
+        for k, v in sorted(two_level.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+    ]
+    validation = (
+        report.get("validation") if isinstance(report.get("validation"), Mapping) else {}
+    )
+    return {
+        "total_worklist_directories": len(scaffold),
+        "full_total": scan.get("full_total", len(scaffold)),
+        "top_level_distribution": top_level_sorted,
+        "top_12_directories": top_12,
+        "profile_distribution": profiles,
+        "direct_files_distribution": file_buckets,
+        "largest_directory": largest_dir,
+        "first_run": bool(report.get("first_run", False)),
+        "validation_summary": {
+            "checked": validation.get("checked", 0),
+            "by_check": validation.get("by_check", {}),
+            "audit_failure_count": validation.get("audit_failure_count", 0),
+            "blocking_failure_count": validation.get("blocking_failure_count", 0),
+            "known_issue_count": validation.get("known_issue_count", 0),
+        },
+    }
+
+
+def _unified_diff_summary(
+    label: str,
+    before: str,
+    after: str,
+    *,
+    max_lines: int = 80,
+) -> dict[str, Any]:
+    diff_lines = list(
+        difflib.unified_diff(
+            before.splitlines(),
+            after.splitlines(),
+            fromfile=f"a/{label}",
+            tofile=f"b/{label}",
+            lineterm="",
+        )
+    )
+    added = sum(1 for line in diff_lines if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in diff_lines if line.startswith("-") and not line.startswith("---"))
+    truncated = len(diff_lines) > max_lines
+    return {
+        "path": label,
+        "added_lines": added,
+        "removed_lines": removed,
+        "truncated": truncated,
+        "hunk_lines": diff_lines[:max_lines],
+    }
+
+
+def build_dry_run_diff(prepared: PreparedSync) -> dict[str, Any]:
+    """Build a structured diff summary comparing current files vs staged candidates (#17)."""
+
+    file_diffs: list[dict[str, Any]] = []
+    if prepared.claude_changed:
+        file_diffs.append(
+            _unified_diff_summary(
+                "CLAUDE.md",
+                prepared.original_claude,
+                prepared.claude_candidate,
+            )
+        )
+    originals = prepared.marker_originals or {}
+    for rel_path in sorted(prepared.marker_contents):
+        before = originals.get(rel_path, "")
+        after = prepared.marker_contents[rel_path]
+        if before != after:
+            file_diffs.append(
+                _unified_diff_summary(f"project_docs/{rel_path}", before, after)
+            )
+
+    old_files: dict[str, str] = {}
+    if isinstance(prepared.current_manifest, Mapping):
+        for entry in prepared.current_manifest.get("files", []):
+            if isinstance(entry, Mapping) and isinstance(entry.get("path"), str):
+                old_files[str(entry["path"])] = str(entry.get("sha256", ""))
+    new_files: dict[str, str] = {
+        str(entry["path"]): str(entry.get("sha256", ""))
+        for entry in prepared.manifest.get("files", [])
+        if isinstance(entry, Mapping) and isinstance(entry.get("path"), str)
+    }
+    added_docs = sorted(set(new_files) - set(old_files))
+    removed_docs = sorted(set(old_files) - set(new_files))
+    modified_docs = sorted(
+        p for p in (set(new_files) & set(old_files)) if new_files[p] != old_files[p]
+    )
+    return {
+        "total_changed_files": len(file_diffs),
+        "file_diffs": file_diffs,
+        "manifest_changes": {
+            "added": added_docs,
+            "removed": removed_docs,
+            "modified": modified_docs,
+            "added_count": len(added_docs),
+            "removed_count": len(removed_docs),
+            "modified_count": len(modified_docs),
+        },
+    }
+
+
+def _heuristic_exclude_suggestions(root: Path) -> list[dict[str, str]]:
+    """Scan root lightly and return heuristic exclusion suggestions for --init (#1)."""
+
+    suggestions: list[dict[str, str]] = []
+    default_excluded = set(proj_doc_config.DEFAULT_EXCLUDE_NAMES)
+    seen_prefixes: list[str] = []
+
+    def _under_suggested(rel_posix: str) -> bool:
+        return any(
+            rel_posix == prefix or rel_posix.startswith(f"{prefix}/")
+            for prefix in seen_prefixes
+        )
+
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        rel = "" if current == root else current.relative_to(root).as_posix()
+        # Prune default-excluded and hidden directories.
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if not d.startswith(".")
+            and d not in default_excluded
+            and not _under_suggested(d if not rel else f"{rel}/{d}")
+        )
+        if not rel or _under_suggested(rel):
+            continue
+        name = current.name
+        reason: str | None = None
+        if name.casefold() in _INIT_ARTIFACT_DIR_NAMES:
+            reason = f"目录名匹配常见产物/报告目录 ({name})"
+        elif len(filenames) > 100:
+            reason = f"直接文件数过多 ({len(filenames)} > 100)"
+        elif len(filenames) >= 10:
+            suffixes = [Path(fn).suffix.casefold() for fn in filenames]
+            has_code = any(s in _INIT_CODE_SUFFIXES for s in suffixes)
+            data_count = sum(1 for s in suffixes if s in _INIT_DATA_SUFFIXES)
+            if not has_code and (data_count / len(filenames)) >= 0.8:
+                reason = f"高占比数据/报告文件且无源码 ({data_count}/{len(filenames)})"
+        if reason is not None:
+            suggestions.append({"path": rel, "reason": reason})
+            seen_prefixes.append(rel)
+            dirnames[:] = []
+
+    suggestions.sort(key=lambda item: item["path"])
+    return suggestions
+
+
+def init_project(root: str | os.PathLike[str] = ".") -> tuple[dict[str, Any], int]:
+    """Initialize project_docs/ and a .projdoc.toml skeleton with heuristic excludes (#1)."""
+
+    supplied = Path(root)
+    lexical_root = Path(os.path.abspath(supplied))
+    try:
+        resolved_root = lexical_root.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise SyncInputError(f"project root cannot be resolved: {supplied}: {exc}") from exc
+    if _is_reparse(lexical_root) or not resolved_root.is_dir():
+        raise SyncInputError(f"project root must be a real directory: {supplied}")
+
+    docs_dir = resolved_root / "project_docs"
+    docs_created = False
+    if os.path.lexists(docs_dir):
+        if _is_reparse(docs_dir) or not docs_dir.is_dir():
+            raise SyncInputError(f"project_docs exists but is not a real directory: {docs_dir}")
+    else:
+        docs_dir.mkdir(parents=False, exist_ok=True)
+        docs_created = True
+
+    suggestions = _heuristic_exclude_suggestions(resolved_root)
+    config_path = resolved_root / proj_doc_config.CONFIG_FILENAME
+    config_created = False
+    if not os.path.lexists(config_path):
+        lines = [
+            "# proj-doc-builder project configuration (.projdoc.toml)",
+            "# 取消注释或补充需要排除的目录路径，然后运行 sync_project_docs.py --dry-run --summary",
+            "",
+            "strict_config = false",
+            "",
+            "[scan]",
+            "exclude_names = []",
+            "exclude_paths = [",
+        ]
+        if suggestions:
+            for item in suggestions:
+                lines.append(f'  # "{item["path"]}",  # 启发式建议排除: {item["reason"]}')
+        else:
+            lines.append('  # "path/to/generated_reports",')
+        lines.extend(
+            [
+                "]",
+                "use_mtime_cache = false",
+                "",
+                "[claude_index]",
+                f"max_bytes = {proj_doc_config.DEFAULT_CLAUDE_MAX_BYTES}",
+                f"max_depth = {proj_doc_config.DEFAULT_CLAUDE_MAX_DEPTH}",
+                f"collapse_threshold = {proj_doc_config.DEFAULT_CLAUDE_COLLAPSE_THRESHOLD}",
+                "",
+                "[publish]",
+                f"max_history_entries = {proj_doc_config.DEFAULT_PUBLISH_MAX_HISTORY}",
+                "",
+                "[validation]",
+                "# architecture_terms = []",
+                "# relation_terms = []",
+                "# [[validation.expected_failures]]",
+                '# path = "example/module.md"',
+                "# check_id = 4",
+                '# reason = "boundary directory"',
+                '# review_date = "2026-12-31"',
+                "",
+            ]
+        )
+        contract.atomic_write_utf8(config_path, "\n".join(lines))
+        config_created = True
+
+    return (
+        {
+            "schema_version": RESULT_SCHEMA_VERSION,
+            "ok": True,
+            "mode": "init",
+            "root": resolved_root.as_posix(),
+            "project_docs_path": docs_dir.as_posix(),
+            "project_docs_created": docs_created,
+            "config_path": config_path.as_posix(),
+            "config_created": config_created,
+            "suggested_excludes": suggestions,
+            "warnings": [],
+            "errors": [],
+        },
+        EXIT_OK,
+    )
+
+
+def upgrade_plan_project(root: str | os.PathLike[str] = ".") -> tuple[dict[str, Any], int]:
+    """Report documents whose doc_contract_version lags behind DOC_CONTRACT_VERSION (#13)."""
+
+    paths = _project_paths(root)
+    raw_manifest = _optional_bytes(paths.manifest_path)
+    if raw_manifest is None:
+        return (
+            {
+                "schema_version": RESULT_SCHEMA_VERSION,
+                "ok": True,
+                "mode": "upgrade-plan",
+                "root": paths.root.as_posix(),
+                "manifest_exists": False,
+                "target_contract_version": contract.DOC_CONTRACT_VERSION,
+                "total_documents": 0,
+                "up_to_date_count": 0,
+                "needs_upgrade_count": 0,
+                "by_version": {},
+                "documents_needing_upgrade": [],
+                "warnings": [],
+                "errors": [],
+            },
+            EXIT_OK,
+        )
+    loaded = contract.parse_json_strict(
+        raw_manifest.decode("utf-8", errors="strict"),
+        source=str(paths.manifest_path),
+    )
+    if not isinstance(loaded, Mapping):
+        raise SyncInputError("manifest must be a JSON object")
+    files = loaded.get("files") if isinstance(loaded.get("files"), list) else []
+    by_version: dict[str, int] = {}
+    needing: list[dict[str, Any]] = []
+    for entry in files:
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("path"), str):
+            continue
+        ver = entry.get("doc_contract_version")
+        current_ver = ver if isinstance(ver, str) and ver else "legacy"
+        by_version[current_ver] = by_version.get(current_ver, 0) + 1
+        if current_ver != contract.DOC_CONTRACT_VERSION:
+            needing.append(
+                {
+                    "path": str(entry["path"]),
+                    "current_version": current_ver,
+                    "target_version": contract.DOC_CONTRACT_VERSION,
+                    "generator": entry.get("generator"),
+                }
+            )
+    needing.sort(key=lambda item: item["path"])
+    total = sum(by_version.values())
+    return (
+        {
+            "schema_version": RESULT_SCHEMA_VERSION,
+            "ok": True,
+            "mode": "upgrade-plan",
+            "root": paths.root.as_posix(),
+            "manifest_exists": True,
+            "target_contract_version": contract.DOC_CONTRACT_VERSION,
+            "total_documents": total,
+            "up_to_date_count": total - len(needing),
+            "needs_upgrade_count": len(needing),
+            "by_version": dict(sorted(by_version.items())),
+            "documents_needing_upgrade": needing,
+            "warnings": [],
+            "errors": [],
+        },
+        EXIT_OK,
+    )
+
+
+def migrate_manifest_project(
+    root: str | os.PathLike[str] = ".",
+    *,
+    dry_run: bool = False,
+    lock_timeout: float = 10.0,
+) -> tuple[dict[str, Any], int]:
+    """Migrate project_docs/_manifest.json metadata in-place without rescanning (#14)."""
+
+    paths = _project_paths(root)
+    migration = contract.migrate_manifest(
+        paths.docs_root,
+        manifest_path=paths.manifest_path,
+        dry_run=dry_run,
+        timeout=lock_timeout,
+    )
+    return (
+        {
+            "schema_version": RESULT_SCHEMA_VERSION,
+            "ok": True,
+            "mode": "migrate-manifest",
+            "root": paths.root.as_posix(),
+            "migration": migration,
+            "warnings": [],
+            "errors": [],
+        },
+        EXIT_OK,
+    )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Stage, validate, and atomically finalize project_docs synchronization"
@@ -3648,8 +4228,40 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="recover one pending coordinator publish transaction",
     )
+    mode.add_argument(
+        "--init",
+        action="store_true",
+        help="initialize project_docs/ and .projdoc.toml with heuristic exclusions",
+    )
+    mode.add_argument(
+        "--upgrade-plan",
+        action="store_true",
+        help="report documents whose contract version lags behind the current version",
+    )
+    mode.add_argument(
+        "--migrate-manifest",
+        action="store_true",
+        help="migrate _manifest.json metadata in-place without rescanning",
+    )
     parser.add_argument(
         "--full", action="store_true", help="select all directories for audit"
+    )
+    parser.add_argument(
+        "--summary",
+        "--compact",
+        dest="summary",
+        action="store_true",
+        help="emit a compact dry-run summary instead of the full worklist",
+    )
+    parser.add_argument(
+        "--diff",
+        action="store_true",
+        help="include unified diff summaries for planned changes in dry-run output",
+    )
+    parser.add_argument(
+        "--scaffold-dump",
+        metavar="PATH",
+        help="write the worklist scaffold as a standalone JSON file",
     )
     parser.add_argument("--lock-timeout", type=float, default=10.0)
     parser.add_argument(
@@ -3658,18 +4270,147 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _emit(result: Mapping[str, Any], *, as_json: bool) -> None:
+def _compact_json_report(result: Mapping[str, Any]) -> dict[str, Any]:
+    summary = build_dry_run_summary(result)
+    validation = (
+        result.get("validation") if isinstance(result.get("validation"), Mapping) else {}
+    )
+    compact: dict[str, Any] = {
+        "schema_version": result.get("schema_version", RESULT_SCHEMA_VERSION),
+        "ok": result.get("ok"),
+        "mode": result.get("mode"),
+        "root": result.get("root"),
+        "run_timestamp": result.get("run_timestamp"),
+        "first_run": result.get("first_run"),
+        "summary": summary,
+        "validation": {
+            "strict_mode_enabled": validation.get("strict_mode_enabled", False),
+            "checked": validation.get("checked", 0),
+            "by_check": validation.get("by_check", {}),
+            "audit_failure_count": validation.get("audit_failure_count", 0),
+            "blocking_failure_count": validation.get("blocking_failure_count", 0),
+            "known_issue_count": validation.get("known_issue_count", 0),
+        },
+        "planned_writes": result.get("planned_writes", []),
+        "warnings": result.get("warnings", []),
+        "errors": result.get("errors", []),
+        "exit_code": result.get("exit_code"),
+    }
+    if "first_run_notice" in result:
+        compact["first_run_notice"] = result["first_run_notice"]
+    if "diff" in result:
+        compact["diff"] = result["diff"]
+    if "scaffold_dump" in result:
+        compact["scaffold_dump"] = result["scaffold_dump"]
+    return compact
+
+
+def _emit(
+    result: Mapping[str, Any],
+    *,
+    as_json: bool,
+    summary_mode: bool = False,
+) -> None:
     if as_json:
-        sys.stdout.write(contract.stable_json_dumps(dict(result)))
+        payload = (
+            _compact_json_report(result)
+            if summary_mode and "scan" in result
+            else dict(result)
+        )
+        sys.stdout.write(contract.stable_json_dumps(payload))
         return
     status = "通过" if result.get("ok") else "失败"
-    print(f"proj-doc-builder {result.get('mode', 'unknown')}: {status}")
-    manifest = result.get("manifest")
-    if isinstance(manifest, Mapping):
+    mode_label = result.get("mode", "unknown")
+    print(f"proj-doc-builder {mode_label}: {status}")
+    if result.get("first_run_notice"):
+        print(f"提示: {result['first_run_notice']}")
+    if mode_label == "init":
         print(
-            f"文档: {manifest.get('total')}，generation: "
-            f"{manifest.get('generation_id')}"
+            f"project_docs: {'已创建' if result.get('project_docs_created') else '已存在'} "
+            f"({result.get('project_docs_path')})"
         )
+        print(
+            f".projdoc.toml: {'已生成' if result.get('config_created') else '已保留'} "
+            f"({result.get('config_path')})"
+        )
+        suggestions = result.get("suggested_excludes", [])
+        if suggestions:
+            print(f"启发式建议排除 ({len(suggestions)} 项):")
+            for item in suggestions[:15]:
+                print(f"  - {item['path']} ({item['reason']})")
+    elif mode_label == "upgrade-plan":
+        print(
+            f"目标契约版本: {result.get('target_contract_version')}，"
+            f"总文档: {result.get('total_documents')}，"
+            f"待升级: {result.get('needs_upgrade_count')}"
+        )
+        by_ver = result.get("by_version") or {}
+        if by_ver:
+            print("版本分布: " + ", ".join(f"{k}: {v}" for k, v in by_ver.items()))
+    elif mode_label == "migrate-manifest":
+        mig = result.get("migration") or {}
+        print(
+            f"Manifest 迁移: schema v{mig.get('previous_schema_version')} -> "
+            f"v{mig.get('schema_version')}, updated={mig.get('updated_entries')}"
+        )
+    else:
+        manifest = result.get("manifest")
+        if isinstance(manifest, Mapping):
+            print(
+                f"文档: {manifest.get('total')}，generation: "
+                f"{manifest.get('generation_id')}"
+            )
+        if summary_mode and "scan" in result:
+            summary = build_dry_run_summary(result)
+            top_dist = ", ".join(
+                f"{k} {v}" for k, v in list(summary["top_level_distribution"].items())[:10]
+            )
+            print(f"顶层分布: {top_dist}")
+            top_12 = ", ".join(
+                f"{item['path']} {item['directories']}"
+                for item in summary["top_12_directories"]
+            )
+            if top_12:
+                print(f"前 12 大目录: {top_12}")
+            prof = summary["profile_distribution"]
+            print(
+                f"profile 分布: standard {prof.get('standard', 0)}, "
+                f"placeholder {prof.get('placeholder', 0)}"
+            )
+            fb = summary["direct_files_distribution"]
+            print(
+                "direct_files 分布: "
+                + ", ".join(f"{k} 文件 {v} 目录" for k, v in fb.items() if v)
+            )
+            largest = summary.get("largest_directory")
+            if largest:
+                print(
+                    f"最大目录: {largest['path']} ({largest['direct_files']} 个直接文件)"
+                )
+            vs = summary["validation_summary"]
+            nonzero_checks = {k: v for k, v in (vs.get("by_check") or {}).items() if v}
+            print(
+                f"校验汇总: checked={vs['checked']}, audit_failures={vs['audit_failure_count']}, "
+                f"blocking={vs['blocking_failure_count']}, known_issues={vs['known_issue_count']}"
+                + (f", by_check={nonzero_checks}" if nonzero_checks else "")
+            )
+        diff_info = result.get("diff")
+        if isinstance(diff_info, Mapping):
+            mc = diff_info.get("manifest_changes") or {}
+            print(
+                f"变更摘要: changed_files={diff_info.get('total_changed_files', 0)}, "
+                f"docs(+{mc.get('added_count', 0)}/-{mc.get('removed_count', 0)}/~{mc.get('modified_count', 0)})"
+            )
+            for fd in diff_info.get("file_diffs", []):
+                print(
+                    f"  {fd['path']}: +{fd['added_lines']}/-{fd['removed_lines']}"
+                )
+    for warning in result.get("warnings", []):
+        if isinstance(warning, Mapping):
+            print(
+                f"WARNING [{warning.get('code')}]: {warning.get('message')}",
+                file=sys.stderr,
+            )
     for error in result.get("errors", []):
         if isinstance(error, Mapping):
             print(
@@ -3680,11 +4421,33 @@ def _emit(result: Mapping[str, Any], *, as_json: bool) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     _configure_stdio()
     args = _parser().parse_args(argv)
-    mode = "recover" if args.recover else "apply" if args.apply else "dry-run"
+    mode = (
+        "init"
+        if args.init
+        else "upgrade-plan"
+        if args.upgrade_plan
+        else "migrate-manifest"
+        if args.migrate_manifest
+        else "recover"
+        if args.recover
+        else "apply"
+        if args.apply
+        else "dry-run"
+    )
     try:
         if args.lock_timeout < 0:
             raise SyncInputError("--lock-timeout must be non-negative")
-        if args.recover:
+        if args.init:
+            result, exit_code = init_project(args.root)
+        elif args.upgrade_plan:
+            result, exit_code = upgrade_plan_project(args.root)
+        elif args.migrate_manifest:
+            result, exit_code = migrate_manifest_project(
+                args.root,
+                dry_run=args.dry_run,
+                lock_timeout=args.lock_timeout,
+            )
+        elif args.recover:
             if args.full:
                 raise SyncInputError("--full cannot be combined with --recover")
             result, exit_code = recover_project(
@@ -3697,6 +4460,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 apply=args.apply,
                 force_full=args.full,
                 lock_timeout=args.lock_timeout,
+                include_diff=args.diff,
+                scaffold_dump=args.scaffold_dump,
             )
     except SyncPublishError as exc:
         result = exc.result
@@ -3712,7 +4477,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = _empty_error_result(mode, "input-or-operational-error", str(exc))
         exit_code = EXIT_INPUT_ERROR
     result["exit_code"] = exit_code
-    _emit(result, as_json=args.json)
+    _emit(result, as_json=args.json, summary_mode=args.summary)
     return exit_code
 
 

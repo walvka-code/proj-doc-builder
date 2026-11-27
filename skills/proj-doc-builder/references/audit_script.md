@@ -1,6 +1,13 @@
-# 全量文件清单审计脚本参考
+# 全量文件清单审计参考
 
-> Phase 2.6 / Phase 6 使用的审计脚本模板。Agent 可基于此编写 Python 脚本，也可自行实现等效逻辑。
+> **优先使用内置工具**：`validate_doc.py` 已内置并行全量文件清单审计（自动排除 `.quarantine/`、`_*`、`index.md` 并遵循 `.projdoc.toml` 排除规则），无需每次临时编写脚本：
+>
+> ```powershell
+> $env:PYTHONIOENCODING='utf-8'
+> python "<skill-dir>/tools/validate_doc.py" --audit-inventory . --json
+> ```
+>
+> 下方保留等效独立脚本模板以供参考。
 
 ## 脚本功能
 

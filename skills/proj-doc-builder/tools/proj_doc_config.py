@@ -55,6 +55,41 @@ class ConfigError(ValueError):
     """Raised when ``.projdoc.toml`` is malformed, unsafe, or invalid."""
 
 
+def is_placeholder_directory(
+    files: Sequence[str], subdirs: Sequence[str]
+) -> bool:
+    """Canonical placeholder directory predicate shared by scanner and validator.
+
+    A directory is a placeholder iff it has no non-excluded subdirectories and
+    its visible files are empty or solely ``__init__.py``.
+    """
+
+    if subdirs:
+        return False
+    return {name.casefold() for name in files}.issubset({"__init__.py"})
+
+
+@dataclass(frozen=True)
+class ExpectedFailureRule:
+    """Known expected validation failure exempted from ``audit_failures``."""
+
+    path: str
+    check_id: int
+    reason: str
+    review_date: str = ""
+
+
+@dataclass(frozen=True)
+class ValidationConfig:
+    """Validation customization and known-issue allowlist settings."""
+
+    architecture_terms: tuple[str, ...] = ()
+    relation_terms: tuple[str, ...] = ()
+    extra_architecture_terms: tuple[str, ...] = ()
+    extra_relation_terms: tuple[str, ...] = ()
+    expected_failures: tuple[ExpectedFailureRule, ...] = ()
+
+
 @dataclass(frozen=True)
 class ScanConfig:
     """Scanner exclusion, depth, and caching settings."""
@@ -102,6 +137,9 @@ class ProjectDocConfig:
     scan: ScanConfig = field(default_factory=ScanConfig)
     claude_index: ClaudeIndexConfig = field(default_factory=ClaudeIndexConfig)
     publish: PublishConfig = field(default_factory=PublishConfig)
+    validation: ValidationConfig = field(default_factory=ValidationConfig)
+    strict_config: bool = False
+    warnings: tuple[str, ...] = ()
     config_path: str | None = None
 
 
@@ -150,29 +188,101 @@ def _require_string_list(table: Mapping[str, Any], key: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in value if item.strip())
 
 
+def _handle_unknown_keys(
+    label: str,
+    unknown: set[str],
+    *,
+    strict: bool,
+    warnings: list[str],
+) -> None:
+    if not unknown:
+        return
+    message = f"unknown {label}: {sorted(unknown)}"
+    if strict:
+        raise ConfigError(message)
+    warnings.append(message)
+
+
+def _parse_expected_failures(raw: Any) -> tuple[ExpectedFailureRule, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigError(
+            "[validation].expected_failures must be an array of tables"
+        )
+    rules: list[ExpectedFailureRule] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            raise ConfigError(
+                f"validation.expected_failures[{index}] must be a table"
+            )
+        raw_path = item.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ConfigError(
+                f"validation.expected_failures[{index}].path must be a non-empty string"
+            )
+        norm_path = raw_path.strip().replace("\\", "/").strip("/")
+        if not norm_path or "\0" in norm_path or ".." in norm_path.split("/"):
+            raise ConfigError(
+                f"validation.expected_failures[{index}].path is invalid: {raw_path!r}"
+            )
+        check_id = item.get("check_id")
+        if type(check_id) is not int or not (1 <= check_id <= 9):
+            raise ConfigError(
+                f"validation.expected_failures[{index}].check_id must be an integer 1..9"
+            )
+        reason = item.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ConfigError(
+                f"validation.expected_failures[{index}].reason must be a non-empty string"
+            )
+        review_date = item.get("review_date", "")
+        if not isinstance(review_date, str):
+            raise ConfigError(
+                f"validation.expected_failures[{index}].review_date must be a string"
+            )
+        rules.append(
+            ExpectedFailureRule(
+                path=norm_path,
+                check_id=check_id,
+                reason=reason.strip(),
+                review_date=review_date.strip(),
+            )
+        )
+    return tuple(rules)
+
+
 def parse_config_dict(
     data: Mapping[str, Any], *, config_path: str | None = None
 ) -> ProjectDocConfig:
     """Validate and build a :class:`ProjectDocConfig` from parsed TOML data."""
 
-    allowed_top = {"scan", "claude_index", "publish"}
-    unknown_top = set(data) - allowed_top
-    if unknown_top:
-        raise ConfigError(
-            f"unknown top-level config section(s): {sorted(unknown_top)}"
-        )
+    strict_config = _require_bool(data, "strict_config", False)
+    warnings: list[str] = []
+
+    allowed_top = {"strict_config", "scan", "claude_index", "publish", "validation"}
+    _handle_unknown_keys(
+        "top-level config section(s)",
+        set(data) - allowed_top,
+        strict=strict_config,
+        warnings=warnings,
+    )
 
     raw_scan = data.get("scan", {})
     if not isinstance(raw_scan, Mapping):
         raise ConfigError("[scan] must be a table")
-    unknown_scan = set(raw_scan) - {
-        "max_depth",
-        "exclude_names",
-        "exclude_paths",
-        "use_mtime_cache",
-    }
-    if unknown_scan:
-        raise ConfigError(f"unknown [scan] key(s): {sorted(unknown_scan)}")
+    _handle_unknown_keys(
+        "[scan] key(s)",
+        set(raw_scan)
+        - {
+            "max_depth",
+            "exclude_names",
+            "exclude_paths",
+            "use_mtime_cache",
+        },
+        strict=strict_config,
+        warnings=warnings,
+    )
     extra_names = _require_string_list(raw_scan, "exclude_names")
     raw_paths = _require_string_list(raw_scan, "exclude_paths")
     exclude_paths = tuple(_normalize_exclude_path(item) for item in raw_paths)
@@ -188,13 +298,17 @@ def parse_config_dict(
     raw_claude = data.get("claude_index", {})
     if not isinstance(raw_claude, Mapping):
         raise ConfigError("[claude_index] must be a table")
-    unknown_claude = set(raw_claude) - {
-        "max_bytes",
-        "max_depth",
-        "collapse_threshold",
-    }
-    if unknown_claude:
-        raise ConfigError(f"unknown [claude_index] key(s): {sorted(unknown_claude)}")
+    _handle_unknown_keys(
+        "[claude_index] key(s)",
+        set(raw_claude)
+        - {
+            "max_bytes",
+            "max_depth",
+            "collapse_threshold",
+        },
+        strict=strict_config,
+        warnings=warnings,
+    )
     claude_cfg = ClaudeIndexConfig(
         max_bytes=_require_non_negative_int(
             raw_claude, "max_bytes", DEFAULT_CLAUDE_MAX_BYTES, minimum=0
@@ -213,9 +327,12 @@ def parse_config_dict(
     raw_publish = data.get("publish", {})
     if not isinstance(raw_publish, Mapping):
         raise ConfigError("[publish] must be a table")
-    unknown_publish = set(raw_publish) - {"max_history_entries"}
-    if unknown_publish:
-        raise ConfigError(f"unknown [publish] key(s): {sorted(unknown_publish)}")
+    _handle_unknown_keys(
+        "[publish] key(s)",
+        set(raw_publish) - {"max_history_entries"},
+        strict=strict_config,
+        warnings=warnings,
+    )
     publish_cfg = PublishConfig(
         max_history_entries=_require_non_negative_int(
             raw_publish,
@@ -225,10 +342,43 @@ def parse_config_dict(
         )
     )
 
+    raw_validation = data.get("validation", {})
+    if not isinstance(raw_validation, Mapping):
+        raise ConfigError("[validation] must be a table")
+    _handle_unknown_keys(
+        "[validation] key(s)",
+        set(raw_validation)
+        - {
+            "architecture_terms",
+            "relation_terms",
+            "extra_architecture_terms",
+            "extra_relation_terms",
+            "expected_failures",
+        },
+        strict=strict_config,
+        warnings=warnings,
+    )
+    validation_cfg = ValidationConfig(
+        architecture_terms=_require_string_list(raw_validation, "architecture_terms"),
+        relation_terms=_require_string_list(raw_validation, "relation_terms"),
+        extra_architecture_terms=_require_string_list(
+            raw_validation, "extra_architecture_terms"
+        ),
+        extra_relation_terms=_require_string_list(
+            raw_validation, "extra_relation_terms"
+        ),
+        expected_failures=_parse_expected_failures(
+            raw_validation.get("expected_failures")
+        ),
+    )
+
     return ProjectDocConfig(
         scan=scan_cfg,
         claude_index=claude_cfg,
         publish=publish_cfg,
+        validation=validation_cfg,
+        strict_config=strict_config,
+        warnings=tuple(warnings),
         config_path=config_path,
     )
 

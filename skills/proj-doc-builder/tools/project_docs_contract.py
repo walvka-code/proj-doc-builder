@@ -31,6 +31,7 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import unquote
 
 MANIFEST_SCHEMA_VERSION = 2
+DOC_CONTRACT_VERSION = "4.1"
 DEFAULT_PRODUCER_NAME = "proj-doc-builder"
 DEFAULT_PRODUCER_VERSION = "4.0"
 MANIFEST_FILENAME = "_manifest.json"
@@ -1822,6 +1823,8 @@ def _document_record(
     relative_path: str,
     *,
     fallback_synced_at: str,
+    doc_contract_version: str | None = DOC_CONTRACT_VERSION,
+    generator: str | None = None,
 ) -> dict[str, Any]:
     safe_path, raw, content = _read_project_document_bytes(root, relative_path)
     metadata = parse_document_metadata(
@@ -1833,7 +1836,7 @@ def _document_record(
         metadata.synced_at,
         f"file {relative_path!r} synced_at",
     )
-    return {
+    record: dict[str, Any] = {
         "path": relative_path,
         "depth": safe_path.depth,
         "title": metadata.title,
@@ -1842,6 +1845,11 @@ def _document_record(
         "sha256": sha256_bytes(raw),
         "synced_at": synced_at,
     }
+    if doc_contract_version is not None:
+        record["doc_contract_version"] = doc_contract_version
+    if generator is not None:
+        record["generator"] = generator
+    return record
 
 
 def build_manifest(
@@ -1850,6 +1858,8 @@ def build_manifest(
     producer: Mapping[str, str] | None = None,
     last_synced: str | None = None,
     docs_root_label: str | None = None,
+    doc_contract_version: str | None = DOC_CONTRACT_VERSION,
+    generator: str | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic-order schema-v2 manifest from strict UTF-8 docs."""
 
@@ -1866,6 +1876,11 @@ def build_manifest(
             raise ManifestValidationError(
                 f"producer.{field} must be a non-empty string"
             )
+    effective_generator = (
+        generator
+        if generator is not None
+        else f"{producer_value['name']}/{producer_value['version']}"
+    )
 
     synced_at = _parse_timestamp(last_synced or _utc_now_iso(), "last_synced")
     label = docs_root_label if docs_root_label is not None else root.name
@@ -1880,13 +1895,25 @@ def build_manifest(
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             files = list(
                 executor.map(
-                    lambda rel: _document_record(root, rel, fallback_synced_at=synced_at),
+                    lambda rel: _document_record(
+                        root,
+                        rel,
+                        fallback_synced_at=synced_at,
+                        doc_contract_version=doc_contract_version,
+                        generator=effective_generator,
+                    ),
                     active_paths,
                 )
             )
     else:
         files = [
-            _document_record(root, relative_path, fallback_synced_at=synced_at)
+            _document_record(
+                root,
+                relative_path,
+                fallback_synced_at=synced_at,
+                doc_contract_version=doc_contract_version,
+                generator=effective_generator,
+            )
             for relative_path in active_paths
         ]
     files.sort(key=lambda entry: entry["path"])
@@ -2053,6 +2080,16 @@ def validate_manifest_v2(
             entry.get("synced_at"),
             f"files[{index}].synced_at",
         )
+        if "doc_contract_version" in entry and entry["doc_contract_version"] is not None:
+            _require_nonempty_string(
+                entry["doc_contract_version"],
+                f"files[{index}].doc_contract_version",
+            )
+        if "generator" in entry and entry["generator"] is not None:
+            _require_nonempty_string(
+                entry["generator"],
+                f"files[{index}].generator",
+            )
 
         if verify_files and (target_set is None or path in target_set):
             verify_tasks.append(
@@ -2281,10 +2318,108 @@ def build_and_write_manifest(
     return manifest
 
 
+def migrate_manifest(
+    docs_root: PathLike,
+    *,
+    manifest_path: PathLike | None = None,
+    doc_contract_version: str = DOC_CONTRACT_VERSION,
+    generator: str | None = None,
+    dry_run: bool = False,
+    timeout: float | None = 10.0,
+) -> dict[str, Any]:
+    """Migrate a v1 or older v2 manifest in-place without rescanning source dirs.
+
+    Preserves existing document hashes/metadata for v2 entries and fills missing
+    ``doc_contract_version`` / ``generator`` fields; upgrades v1 entries to v2.
+    """
+
+    supplied = Path(manifest_path or Path(docs_root) / MANIFEST_FILENAME)
+    destination, root = _manifest_location(supplied, docs_root)
+    raw = read_json_strict(destination)
+    if not isinstance(raw, Mapping):
+        raise ManifestSchemaError("manifest JSON root must be an object")
+    loaded = validate_manifest(
+        raw,
+        root,
+        verify_files=False,
+        verify_complete_set=False,
+    )
+    previous_schema = loaded.get("schema_version")
+    producer = loaded.get("producer")
+    if not isinstance(producer, Mapping) or not producer.get("name") or not producer.get("version"):
+        producer_value = {
+            "name": DEFAULT_PRODUCER_NAME,
+            "version": DEFAULT_PRODUCER_VERSION,
+        }
+    else:
+        producer_value = {
+            "name": str(producer["name"]),
+            "version": str(producer["version"]),
+        }
+    effective_generator = (
+        generator
+        if generator is not None
+        else f"{producer_value['name']}/{producer_value['version']}"
+    )
+    synced_at = (
+        loaded.get("last_synced")
+        if isinstance(loaded.get("last_synced"), str) and loaded.get("last_synced")
+        else _utc_now_iso()
+    )
+    updated_entries = 0
+    migrated_files: list[dict[str, Any]] = []
+    for raw_entry in loaded["files"]:
+        entry = copy.deepcopy(dict(raw_entry))
+        changed = False
+        if not entry.get("doc_contract_version"):
+            entry["doc_contract_version"] = doc_contract_version
+            changed = True
+        if not entry.get("generator"):
+            entry["generator"] = effective_generator
+            changed = True
+        if changed:
+            updated_entries += 1
+        migrated_files.append(entry)
+    migrated_files.sort(key=lambda item: item["path"])
+    migrated = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "producer": producer_value,
+        "generation_id": compute_generation_id(migrated_files),
+        "docs_root": str(loaded.get("docs_root") or root.name),
+        "files": migrated_files,
+        "total": len(migrated_files),
+        "depth_counts": _depth_counts(migrated_files),
+        "last_synced": _parse_timestamp(synced_at, "last_synced"),
+    }
+    validated = validate_manifest_v2(
+        migrated,
+        root,
+        verify_files=False,
+        verify_complete_set=False,
+    )
+    wrote = False
+    if not dry_run:
+        write_manifest(destination, validated, timeout=timeout, use_lock=True)
+        wrote = True
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "wrote": wrote,
+        "manifest_path": str(destination),
+        "previous_schema_version": previous_schema,
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "total_files": len(migrated_files),
+        "updated_entries": updated_entries,
+        "doc_contract_version": doc_contract_version,
+        "generation_id": validated["generation_id"],
+    }
+
+
 __all__ = [
     "AtomicWriteError",
     "DEFAULT_PRODUCER_NAME",
     "DEFAULT_PRODUCER_VERSION",
+    "DOC_CONTRACT_VERSION",
     "DocumentMetadata",
     "ExclusiveFileLock",
     "JsonContractError",
@@ -2321,6 +2456,7 @@ __all__ = [
     "iter_local_document_links",
     "load_manifest",
     "manifest_path_depth",
+    "migrate_manifest",
     "parse_document_metadata",
     "parse_json_strict",
     "parse_last_synced_marker",

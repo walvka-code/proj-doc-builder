@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import concurrent.futures
 import functools
 import os
 import re
@@ -26,6 +27,7 @@ from project_docs_contract import (
     PathValidationError,
     ProjectDocsContractError,
     StrictUtf8Error,
+    discover_active_markdown_paths,
     parse_markdown_links,
     read_utf8,
     stable_json_dumps,
@@ -54,10 +56,37 @@ BANNED_WORDS = [
     "一些类",
     "杂项文件",
     "核心业务逻辑与基础设施功能",
-    "规范化的接口抽象、数据处理、状态维护以及执行支持",
-    "协同工作，确保整个生命周期的确定性、高可用与高一致性运行",
+    "规范化的接口抽象",
+    "高可用与高一致性",
     "接受全流程自动化测试与验证",
 ]
+DEFAULT_ARCHITECTURE_TERMS = (
+    "子系统",
+    "协议栈",
+    "模块",
+    "组件",
+    "算法",
+    "固件",
+    "PC 端",
+    "测试层",
+    "数据层",
+    "接口层",
+)
+DEFAULT_RELATION_TERMS = (
+    "上游",
+    "下游",
+    "依赖",
+    "调用",
+    "协作",
+    "输入",
+    "输出",
+    "数据流",
+    "提供",
+    "使用",
+    "传递",
+    "导出",
+    "被",
+)
 STATUS_ICONS = ("✅", "🔶", "⬜")
 # Kept for callers that imported this historical module-level constant.
 PY_EXTENSIONS = {".py", ".pyx", ".pyi"}
@@ -86,6 +115,8 @@ class _ValidationContext:
     profile: str
     profile_mismatch: str | None = None
     virtual_source: bool = False
+    is_boundary: bool = False
+    project_config: proj_doc_config.ProjectDocConfig = proj_doc_config.DEFAULT_CONFIG
 
 
 @dataclass(frozen=True)
@@ -412,7 +443,7 @@ def _source_is_placeholder(
 ) -> bool | None:
     if files is None or subdirs is None:
         return None
-    return not subdirs and set(files).issubset({"__init__.py"})
+    return proj_doc_config.is_placeholder_directory(files, subdirs)
 
 
 def _select_profile(
@@ -474,6 +505,7 @@ def _build_context(
     project_docs_dir: str | os.PathLike[str] | None,
     project_root: str | os.PathLike[str] | None,
     source_inventory: tuple[Sequence[str], Sequence[str]] | None = None,
+    project_config: proj_doc_config.ProjectDocConfig | None = None,
 ) -> tuple[_ValidationContext, str]:
     resolved_doc, docs_root, relative_doc = _resolve_document(
         doc_path, project_docs_dir
@@ -488,10 +520,17 @@ def _build_context(
     if not _is_below(docs_root, resolved_project_root):
         raise PathValidationError("project_docs 根目录越过项目根目录")
 
+    effective_config = (
+        project_config
+        if project_config is not None
+        else proj_doc_config.load_project_config(resolved_project_root)
+    )
+
     resolved_source: Path | None = None
     source_files: tuple[str, ...] | None = None
     source_subdirs: tuple[str, ...] | None = None
     virtual_source = False
+    raw_source_files: tuple[str, ...] | None = None
     if source_inventory is not None:
         if source_dir is None:
             raise PathValidationError("提供 source_inventory 时必须同时提供 source_dir")
@@ -500,8 +539,32 @@ def _build_context(
             resolved_project_root,
             docs_root,
         )
-        source_files = tuple(sorted(str(name) for name in source_inventory[0]))
-        source_subdirs = tuple(sorted(str(name) for name in source_inventory[1]))
+        raw_source_files = tuple(sorted(str(name) for name in source_inventory[0]))
+        is_root_dir = resolved_source == resolved_project_root
+        source_files = tuple(
+            name
+            for name in raw_source_files
+            if not name.startswith(".")
+            and not (is_root_dir and name.casefold() == "claude.md")
+        )
+        rel_dir = (
+            ""
+            if is_root_dir
+            else resolved_source.relative_to(resolved_project_root).as_posix()
+        )
+        filtered_subdirs: list[str] = []
+        for raw_sub in sorted(str(name) for name in source_inventory[1]):
+            if raw_sub.startswith(".") or raw_sub in EXCLUDED_SOURCE_DIRS:
+                continue
+            child_rel = raw_sub if not rel_dir else f"{rel_dir}/{raw_sub}"
+            if proj_doc_config.should_exclude_directory(
+                raw_sub,
+                child_rel,
+                config=effective_config,
+            ):
+                continue
+            filtered_subdirs.append(raw_sub)
+        source_subdirs = tuple(filtered_subdirs)
         virtual_source = True
     elif source_dir is not None:
         resolved_source = _resolve_source_directory(
@@ -512,7 +575,16 @@ def _build_context(
         source_files, source_subdirs = _source_inventory(
             resolved_source,
             resolved_project_root,
+            config=effective_config,
         )
+        raw_source_files = source_files
+
+    is_boundary = (
+        resolved_source is not None
+        and resolved_source != resolved_project_root
+        and raw_source_files is not None
+        and any(name.casefold() == "claude.md" for name in raw_source_files)
+    )
 
     selected_profile, mismatch = _select_profile(
         profile,
@@ -532,6 +604,8 @@ def _build_context(
             profile=selected_profile,
             profile_mismatch=mismatch,
             virtual_source=virtual_source,
+            is_boundary=is_boundary,
+            project_config=effective_config,
         ),
         content,
     )
@@ -750,34 +824,26 @@ def check_3_system_role(
 
     if len(clean) < 50:
         return False, f"系统角色过于简短（{len(clean)} 字符，需 >= 50）"
+    val_cfg = (
+        context.project_config.validation
+        if context is not None
+        else proj_doc_config.DEFAULT_CONFIG.validation
+    )
     architecture_terms = (
-        "子系统",
-        "协议栈",
-        "模块",
-        "组件",
-        "算法",
-        "固件",
-        "PC 端",
-        "测试层",
-        "数据层",
-        "接口层",
+        val_cfg.architecture_terms
+        if val_cfg.architecture_terms
+        else DEFAULT_ARCHITECTURE_TERMS + val_cfg.extra_architecture_terms
     )
     relation_terms = (
-        "上游",
-        "下游",
-        "依赖",
-        "调用",
-        "协作",
-        "输入",
-        "输出",
-        "数据流",
-        "提供",
-        "使用",
-        "传递",
-        "导出",
-        "被",
+        val_cfg.relation_terms
+        if val_cfg.relation_terms
+        else DEFAULT_RELATION_TERMS + val_cfg.extra_relation_terms
     )
-    if not any(term in clean for term in architecture_terms):
+    backtick_entities = set(re.findall(r"`([^`\r\n]+)`", section_text))
+    has_arch = any(term in clean for term in architecture_terms) or (
+        len(backtick_entities) >= 2
+    )
+    if not has_arch:
         return False, "系统角色未说明所属子系统、协议层或模块"
     if not any(term in clean for term in relation_terms):
         return False, "系统角色未说明输入输出、依赖或上下游协作关系"
@@ -829,6 +895,8 @@ def check_4_subdir_table(
 ) -> tuple[bool, str]:
     """Check source subdirectories and their exact Markdown document links."""
 
+    if context is not None and context.is_boundary:
+        return True, "N/A（boundary 目录，子目录不在同步范围）"
     inventory = _inventory_for_check(source_dir, context)
     if inventory is None:
         return False, "未提供源目录，无法精确核验子目录清单"
@@ -891,6 +959,66 @@ def check_5_status(
     return True, f"状态与 {profile} profile 一致: {icon}"
 
 
+def _collect_ast_symbols(
+    stmts: Sequence[ast.stmt],
+    symbols: set[str],
+    *,
+    inside_class: bool = False,
+) -> None:
+    """Collect module top-level definitions, class members, and imports without entering function bodies."""
+
+    for node in stmts:
+        if isinstance(node, ast.ClassDef):
+            symbols.add(node.name)
+            _collect_ast_symbols(node.body, symbols, inside_class=True)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            symbols.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    symbols.add(target.id)
+                    if not inside_class and target.id == "__all__":
+                        if isinstance(node.value, (ast.List, ast.Tuple, ast.Set)):
+                            for elt in node.value.elts:
+                                if isinstance(elt, ast.Constant) and isinstance(
+                                    elt.value, str
+                                ):
+                                    symbols.add(elt.value)
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name):
+                symbols.add(node.target.id)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                if name and name != "*":
+                    symbols.add(name)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                name = alias.asname or alias.name
+                if name and name != "*":
+                    symbols.add(name)
+        elif isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+            _collect_ast_symbols(node.body, symbols, inside_class=inside_class)
+            _collect_ast_symbols(node.orelse, symbols, inside_class=inside_class)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            _collect_ast_symbols(node.body, symbols, inside_class=inside_class)
+        elif isinstance(node, ast.Try):
+            _collect_ast_symbols(node.body, symbols, inside_class=inside_class)
+            for handler in node.handlers:
+                _collect_ast_symbols(handler.body, symbols, inside_class=inside_class)
+            _collect_ast_symbols(node.orelse, symbols, inside_class=inside_class)
+            _collect_ast_symbols(node.finalbody, symbols, inside_class=inside_class)
+        elif hasattr(ast, "TryStar") and isinstance(node, ast.TryStar):
+            _collect_ast_symbols(node.body, symbols, inside_class=inside_class)
+            for handler in node.handlers:
+                _collect_ast_symbols(handler.body, symbols, inside_class=inside_class)
+            _collect_ast_symbols(node.orelse, symbols, inside_class=inside_class)
+            _collect_ast_symbols(node.finalbody, symbols, inside_class=inside_class)
+        elif hasattr(ast, "Match") and isinstance(node, ast.Match):
+            for case in node.cases:
+                _collect_ast_symbols(case.body, symbols, inside_class=inside_class)
+
+
 @functools.lru_cache(maxsize=2048)
 def _extract_ast_symbols_cached(
     path_str: str,
@@ -904,16 +1032,7 @@ def _extract_ast_symbols_cached(
     except Exception:
         return frozenset()
     symbols: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            symbols.add(node.name)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    symbols.add(target.id)
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name):
-                symbols.add(node.target.id)
+    _collect_ast_symbols(tree.body, symbols)
     return frozenset(symbols)
 
 
@@ -923,6 +1042,23 @@ def _extract_ast_symbols(source_file: Path) -> set[str]:
     except OSError:
         return set()
     return set(_extract_ast_symbols_cached(str(source_file), st.st_mtime_ns, st.st_size))
+
+
+def _is_pure_reexport_init(source_file: Path) -> bool:
+    """Return True when ``__init__.py`` has imports/re-exports and no local def/class."""
+
+    try:
+        source_code = source_file.read_text(encoding="utf-8")
+        tree = ast.parse(source_code, filename=str(source_file))
+    except Exception:
+        return False
+    has_import = False
+    for node in tree.body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            has_import = True
+    return has_import
 
 
 def check_6_symbol_table(
@@ -941,8 +1077,20 @@ def check_6_symbol_table(
     is_python_package = inventory is not None and "__init__.py" in inventory[0]
     if not is_python_package:
         return True, "N/A（非 Python 包）"
+    py_files = [name for name in inventory[0] if name.casefold().endswith(".py")]
+    only_init_py = len(py_files) == 1 and py_files[0].casefold() == "__init__.py"
+    pure_reexport = False
+    if only_init_py and context is not None and context.source_dir is not None:
+        if context.virtual_source:
+            pure_reexport = True
+        else:
+            init_file = context.source_dir / py_files[0]
+            if init_file.is_file() and _is_pure_reexport_init(init_file):
+                pure_reexport = True
     section_text = _section(content, "关键符号")
     if not section_text:
+        if pure_reexport:
+            return True, "N/A（纯 re-export 包，无本地函数/类定义）"
         return False, "Python 包目录缺少 ## 关键符号 段"
     rows = _table_rows(section_text, {"符号", "名称"})
     symbol_names: list[str] = []
@@ -984,6 +1132,8 @@ def check_6_symbol_table(
     if issues:
         return False, "; ".join(issues)
     if len(symbol_names) < 3:
+        if pure_reexport:
+            return True, f"N/A（纯 re-export 包，已列出 {len(symbol_names)} 个导出符号）"
         return False, f"Python 包关键符号仅 {len(symbol_names)} 个（需 >= 3）"
     return True, f"关键符号 {len(symbol_names)} 个"
 
@@ -1156,6 +1306,8 @@ def _critical_result(
         "passed": 0,
         "failed": 0,
         "na": len(checks),
+        "known_issue_count": 0,
+        "known_issues": [],
         "critical_failed": 1,
         "critical": True,
         "qualified": False,
@@ -1186,6 +1338,7 @@ def validate_doc(
     project_docs_dir: str | os.PathLike[str] | None = None,
     project_root: str | os.PathLike[str] | None = None,
     source_inventory: tuple[Sequence[str], Sequence[str]] | None = None,
+    project_config: proj_doc_config.ProjectDocConfig | None = None,
 ) -> dict[str, Any]:
     """Run all checks and always return the same complete result structure."""
 
@@ -1197,6 +1350,7 @@ def validate_doc(
             project_docs_dir=project_docs_dir,
             project_root=project_root,
             source_inventory=source_inventory,
+            project_config=project_config,
         )
     except FileNotFoundError:
         return _critical_result(
@@ -1224,7 +1378,10 @@ def validate_doc(
         )
 
     critical_errors = _invalid_link_errors(content, context)
+    expected_rules = context.project_config.validation.expected_failures
+    doc_rel_folded = context.doc_relative.casefold()
     results: list[dict[str, Any]] = []
+    known_issues: list[dict[str, Any]] = []
     for check_id, name, label, function in CHECKS:
         try:
             passed, detail = function(content, source_dir, context=context)
@@ -1238,6 +1395,29 @@ def validate_doc(
             if passed and detail.startswith("N/A")
             else ("PASS" if passed else "FAIL")
         )
+        matched_rule = None
+        if status == "FAIL" and expected_rules:
+            for rule in expected_rules:
+                if (
+                    rule.path.casefold() == doc_rel_folded
+                    and rule.check_id == check_id
+                ):
+                    matched_rule = rule
+                    break
+        if matched_rule is not None:
+            status = "KNOWN_ISSUE"
+            known_issues.append(
+                {
+                    "path": context.doc_relative,
+                    "check_id": check_id,
+                    "name": name,
+                    "label": label,
+                    "detail": detail,
+                    "reason": matched_rule.reason,
+                    "review_date": matched_rule.review_date,
+                }
+            )
+            detail = f"已知预期失败 ({matched_rule.reason}): {detail}"
         results.append(
             {
                 "id": check_id,
@@ -1254,6 +1434,7 @@ def validate_doc(
     passed_count = sum(result["result"] == "PASS" for result in results)
     failed_count = sum(result["result"] == "FAIL" for result in results)
     na_count = sum(result["result"] == "N/A" for result in results)
+    known_issue_count = len(known_issues)
     critical_check_failures = sum(
         result["result"] == "FAIL" and result["severity"] == "critical"
         for result in results
@@ -1271,6 +1452,8 @@ def validate_doc(
         "passed": passed_count,
         "failed": failed_count,
         "na": na_count,
+        "known_issue_count": known_issue_count,
+        "known_issues": known_issues,
         "critical_failed": critical_failed,
         "critical": critical_failed > 0,
         "qualified": qualified,
@@ -1281,11 +1464,138 @@ def validate_doc(
     }
 
 
+def _audit_single_doc_inventory(
+    rel_path: str,
+    root: Path,
+    docs_root: Path,
+    project_config: proj_doc_config.ProjectDocConfig,
+) -> dict[str, Any] | None:
+    """Compare one document's ``## 文件清单`` entries against direct disk files."""
+
+    pure = PurePosixPath(rel_path)
+    if pure.name == "index.md" or pure.name.startswith("_"):
+        return None
+    src_rel = pure.with_suffix("").as_posix()
+    src_dir = root / pure.with_suffix("")
+    try:
+        src_stat = src_dir.lstat()
+    except OSError:
+        return None
+    if os.path.islink(src_dir) or not os.path.isdir(src_dir):
+        return None
+    reparse_flag = 0x400
+    if bool(getattr(src_stat, "st_file_attributes", 0) & reparse_flag):
+        return None
+    if proj_doc_config.should_exclude_directory(
+        src_dir.name, src_rel, config=project_config
+    ):
+        return None
+
+    disk_files = sorted(
+        entry.name
+        for entry in os.scandir(src_dir)
+        if not entry.name.startswith(".") and entry.is_file(follow_symlinks=False)
+    )
+    disk_set = set(disk_files)
+
+    content = read_utf8(docs_root / pure)
+    section_text = _section_any(content, ("文件清单",))
+    if section_text is not None:
+        rows, _issues = _manifest_rows(
+            section_text,
+            kind="file",
+            headers={"文件", "文件名"},
+        )
+        doc_set = {row.name for row in rows}
+    else:
+        doc_set = set()
+
+    missing = sorted(disk_set - doc_set)
+    extra = sorted(doc_set - disk_set)
+    if not missing and not extra:
+        return {"audited": True, "issue": None}
+    return {
+        "audited": True,
+        "issue": {
+            "doc": rel_path,
+            "source_dir": src_rel,
+            "disk_count": len(disk_files),
+            "doc_count": len(doc_set),
+            "missing": missing,
+            "extra": extra,
+        },
+    }
+
+
+def audit_inventory(
+    project_root: str | os.PathLike[str],
+    *,
+    project_docs_dir: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Audit ``## 文件清单`` of every active project_docs document against disk."""
+
+    root = Path(project_root).resolve(strict=True)
+    docs_root = (
+        Path(project_docs_dir).resolve(strict=True)
+        if project_docs_dir is not None
+        else (root / "project_docs").resolve(strict=True)
+    )
+    project_config = proj_doc_config.load_project_config(root)
+    active_paths = discover_active_markdown_paths(docs_root)
+    candidates = [
+        rel
+        for rel in active_paths
+        if PurePosixPath(rel).name != "index.md"
+        and not PurePosixPath(rel).name.startswith("_")
+    ]
+
+    audited_docs = 0
+    issues: list[dict[str, Any]] = []
+    if candidates:
+        max_workers = min(32, (os.cpu_count() or 4) * 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            results = list(
+                executor.map(
+                    lambda rel: _audit_single_doc_inventory(
+                        rel, root, docs_root, project_config
+                    ),
+                    candidates,
+                )
+            )
+        for item in results:
+            if item is None:
+                continue
+            audited_docs += 1
+            if item["issue"] is not None:
+                issues.append(item["issue"])
+
+    issues.sort(key=lambda entry: (entry["doc"].casefold(), entry["doc"]))
+    return {
+        "schema_version": RESULT_SCHEMA_VERSION,
+        "project_root": root.as_posix(),
+        "project_docs": docs_root.as_posix(),
+        "audited_docs": audited_docs,
+        "issue_count": len(issues),
+        "ok": len(issues) == 0,
+        "issues": issues,
+    }
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Validate a project_docs document against its source directory"
     )
-    parser.add_argument("doc", help="Path to the .md document to validate")
+    parser.add_argument(
+        "doc",
+        nargs="?",
+        help="Path to the .md document to validate (omit when using --audit-inventory)",
+    )
+    parser.add_argument(
+        "--audit-inventory",
+        metavar="PROJECT_ROOT",
+        dest="audit_inventory",
+        help="Batch-audit ## 文件清单 of all active project_docs against disk in parallel",
+    )
     parser.add_argument(
         "--source-dir",
         "--source_dir",
@@ -1335,8 +1645,58 @@ def _configure_stdout_utf8() -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
     _configure_stdout_utf8()
+
+    if args.audit_inventory is not None:
+        try:
+            report = audit_inventory(
+                args.audit_inventory,
+                project_docs_dir=args.project_docs,
+            )
+        except (
+            OSError,
+            ValueError,
+            ProjectDocsContractError,
+            proj_doc_config.ConfigError,
+        ) as exc:
+            error_payload = {
+                "schema_version": RESULT_SCHEMA_VERSION,
+                "ok": False,
+                "error_code": "audit-error",
+                "error": str(exc),
+                "issues": [],
+            }
+            if args.json:
+                print(stable_json_dumps(error_payload), end="")
+            else:
+                print(f"ERROR [audit-error]: {exc}", file=sys.stderr)
+            return EXIT_CRITICAL_ERROR
+
+        if args.json:
+            print(stable_json_dumps(report), end="")
+        elif report["ok"]:
+            print(
+                f"所有 {report['audited_docs']} 份文档文件清单与磁盘一致 ✅"
+            )
+        else:
+            print(
+                f"审计 {report['audited_docs']} 份文档，发现 {report['issue_count']} 份存在文件清单差异:"
+            )
+            for issue in report["issues"]:
+                print(
+                    f"  {issue['doc']}: 磁盘 {issue['disk_count']} / 文档 {issue['doc_count']}"
+                )
+                if issue["missing"]:
+                    print(f"    漏文件: {issue['missing']}")
+                if issue["extra"]:
+                    print(f"    幽灵条目: {issue['extra']}")
+        return EXIT_OK if report["ok"] else EXIT_VALIDATION_FAILED
+
+    if not args.doc:
+        parser.error("the following arguments are required: doc")
+
     result = validate_doc(
         args.doc,
         args.source_dir,

@@ -457,6 +457,8 @@ def test_missing_and_invalid_utf8_documents_return_complete_stable_results(
         "passed",
         "failed",
         "na",
+        "known_issue_count",
+        "known_issues",
         "critical_failed",
         "critical",
         "qualified",

@@ -35,6 +35,7 @@ EXCLUDE_NAMES = set(proj_doc_config.DEFAULT_EXCLUDE_NAMES)
 
 MAX_DEPTH = 8
 SCAN_STATE_SCHEMA_VERSION = 2
+SCANNER_VERSION = "2.2"
 SCAN_STATE_KIND = "proj-doc-builder-directory-scan"
 SCAN_STATE_PRODUCER = {"name": "proj-doc-builder.scan_dirs", "version": "2.1"}
 DEFAULT_STATE_RELATIVE_PATH = Path("project_docs") / "_scan_state.json"
@@ -244,7 +245,13 @@ def _entry_directory_details(entry: os.DirEntry[str]) -> tuple[bool, bool, bool]
         raise ScanError(f"cannot inspect directory entry {entry.path}: {exc}") from exc
 
 
-def _file_snapshot(entry: os.DirEntry[str], root: Path) -> dict[str, Any]:
+def _file_snapshot(
+    entry: os.DirEntry[str],
+    root: Path,
+    *,
+    rel_dir: str = "",
+    mtime_cache: Mapping[tuple[str, str], tuple[int, int, str]] | None = None,
+) -> dict[str, Any]:
     """Hash one verified direct regular file without following a reparse entry."""
 
     path = Path(entry.path)
@@ -252,10 +259,9 @@ def _file_snapshot(entry: os.DirEntry[str], root: Path) -> dict[str, Any]:
         # ``DirEntry.stat`` reports zero file IDs on some Windows/Python builds;
         # path.lstat supplies the handle-comparable identity without following.
         before = path.lstat()
-        is_symlink = entry.is_symlink()
     except OSError as exc:
         raise ScanError(f"cannot stat direct file {entry.path}: {exc}") from exc
-    if is_symlink or _is_reparse(before):
+    if stat.S_ISLNK(before.st_mode) or _is_reparse(before):
         raise ScanError(f"direct file is a symlink or reparse point: {entry.path}")
     if not stat.S_ISREG(before.st_mode):
         raise ScanError(f"direct entry is not a regular file: {entry.path}")
@@ -266,6 +272,23 @@ def _file_snapshot(entry: os.DirEntry[str], root: Path) -> dict[str, Any]:
         raise ScanError(f"cannot resolve direct file {entry.path}: {exc}") from exc
     if not _is_within_root(resolved_before, root):
         raise ScanError(f"direct file resolves outside the scan root: {entry.path}")
+
+    if mtime_cache is not None:
+        cached = mtime_cache.get((rel_dir, entry.name))
+        if cached is not None:
+            cached_size, cached_mtime_ns, cached_sha256 = cached
+            if (
+                int(before.st_size) == cached_size
+                and _mtime_ns(before) == cached_mtime_ns
+            ):
+                return {
+                    "name": entry.name,
+                    "path": entry.name,
+                    "file_type": "regular",
+                    "size": cached_size,
+                    "mtime_ns": cached_mtime_ns,
+                    "sha256": cached_sha256,
+                }
 
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -313,7 +336,7 @@ def _file_snapshot(entry: os.DirEntry[str], root: Path) -> dict[str, Any]:
             not _same_file_identity(opened, finished)
             or not _same_file_identity(finished, final_path_state)
             or _is_reparse(final_path_state)
-            or path.is_symlink()
+            or stat.S_ISLNK(final_path_state.st_mode)
             or not _is_within_root(resolved_final, root)
             or opened.st_size != finished.st_size
             or _mtime_ns(opened) != _mtime_ns(finished)
@@ -394,7 +417,7 @@ def _validated_directory_state(path: Path, root: Path) -> os.stat_result:
         resolved = path.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise ScanError(f"cannot validate directory {path}: {exc}") from exc
-    if path.is_symlink() or _is_reparse(state) or not stat.S_ISDIR(state.st_mode):
+    if stat.S_ISLNK(state.st_mode) or _is_reparse(state) or not stat.S_ISDIR(state.st_mode):
         raise ScanError(
             f"directory became a link, reparse point, or non-directory: {path}"
         )
@@ -407,6 +430,7 @@ def _scan_tree_once(
     root: str | os.PathLike[str],
     *,
     executor: concurrent.futures.ThreadPoolExecutor | None = None,
+    mtime_cache: Mapping[tuple[str, str], tuple[int, int, str]] | None = None,
 ) -> dict[str, Any]:
     """Return one complete safe snapshot plus skipped/unknown subtree reports."""
 
@@ -416,6 +440,7 @@ def _scan_tree_once(
     except proj_doc_config.ConfigError as exc:
         raise ScanError(str(exc)) from exc
     effective_max_depth = min(project_config.scan.max_depth, MAX_DEPTH)
+    active_mtime_cache = mtime_cache if project_config.scan.use_mtime_cache else None
     directories: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     unknown_scopes: list[dict[str, str]] = []
@@ -545,15 +570,22 @@ def _scan_tree_once(
                 continue
             candidate_files.append(entry)
 
-        if executor is not None and len(candidate_files) > 1:
-            files = list(
-                executor.map(
-                    lambda item: _file_snapshot(item, resolved_root),
-                    candidate_files,
+        if active_mtime_cache is not None:
+            def _snapshot_entry(item: os.DirEntry[str]) -> dict[str, Any]:
+                return _file_snapshot(
+                    item,
+                    resolved_root,
+                    rel_dir=relative,
+                    mtime_cache=active_mtime_cache,
                 )
-            )
         else:
-            files = [_file_snapshot(entry, resolved_root) for entry in candidate_files]
+            def _snapshot_entry(item: os.DirEntry[str]) -> dict[str, Any]:
+                return _file_snapshot(item, resolved_root)
+
+        if executor is not None and len(candidate_files) > 1:
+            files = list(executor.map(_snapshot_entry, candidate_files))
+        else:
+            files = [_snapshot_entry(entry) for entry in candidate_files]
 
         child_names.sort(key=lambda value: (value.casefold(), value))
         files.sort(key=lambda value: (value["name"].casefold(), value["name"]))
@@ -638,7 +670,53 @@ def _stable_scan_payload(scan: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _scan_tree(root: str | os.PathLike[str]) -> dict[str, Any]:
+def _extract_mtime_cache(
+    previous: Mapping[str, Any] | None,
+) -> dict[tuple[str, str], tuple[int, int, str]] | None:
+    """Build an optional ``(rel_dir, name) -> (size, mtime_ns, sha256)`` cache."""
+
+    if not isinstance(previous, Mapping):
+        return None
+    snapshot = previous.get("snapshot")
+    if not isinstance(snapshot, Mapping):
+        return None
+    directories = snapshot.get("directories")
+    if not isinstance(directories, list):
+        return None
+    cache: dict[tuple[str, str], tuple[int, int, str]] = {}
+    for record in directories:
+        if not isinstance(record, Mapping):
+            continue
+        rel_dir = record.get("path")
+        dir_snap = record.get("snapshot")
+        if not isinstance(rel_dir, str) or not isinstance(dir_snap, Mapping):
+            continue
+        files = dir_snap.get("files")
+        if not isinstance(files, list):
+            continue
+        for file_info in files:
+            if not isinstance(file_info, Mapping):
+                continue
+            name = file_info.get("name")
+            size = file_info.get("size")
+            mtime_ns = file_info.get("mtime_ns")
+            sha256 = file_info.get("sha256")
+            if (
+                isinstance(name, str)
+                and type(size) is int
+                and type(mtime_ns) is int
+                and isinstance(sha256, str)
+                and _SHA256_RE.match(sha256)
+            ):
+                cache[(rel_dir, name)] = (size, mtime_ns, sha256)
+    return cache or None
+
+
+def _scan_tree(
+    root: str | os.PathLike[str],
+    *,
+    mtime_cache: Mapping[tuple[str, str], tuple[int, int, str]] | None = None,
+) -> dict[str, Any]:
     """Require two consecutive equal full scans or fail after bounded retries."""
 
     resolved_root = _resolved_root(root)
@@ -646,10 +724,17 @@ def _scan_tree(root: str | os.PathLike[str]) -> dict[str, Any]:
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         previous: dict[str, Any] | None = None
         for pass_index in range(_STABLE_SCAN_MAX_PASSES):
-            current = _scan_tree_once(resolved_root, executor=executor)
-            if previous is not None and _stable_scan_payload(
-                previous
-            ) == _stable_scan_payload(current):
+            current = _scan_tree_once(
+                resolved_root,
+                executor=executor,
+                mtime_cache=mtime_cache,
+            )
+            if (
+                previous is not None
+                and previous["directories"] == current["directories"]
+                and previous["skipped_directories"] == current["skipped_directories"]
+                and previous["unknown_scopes"] == current["unknown_scopes"]
+            ):
                 return current
             previous = current
             _scan_fault(f"after-pass-{pass_index + 1}", resolved_root)
@@ -1104,6 +1189,7 @@ def _candidate_generation_payload(data: Mapping[str, Any]) -> dict[str, Any]:
     payload.pop("committed_at", None)
     payload.pop("state_path", None)
     payload.pop("manifest_generation_id", None)
+    payload.pop("doc_hash_cache", None)
     if payload.get("state_role") == "committed":
         snapshot = _require_mapping(payload.get("snapshot"), "snapshot")
         records = _require_list(snapshot.get("directories"), "snapshot.directories")
@@ -1153,7 +1239,7 @@ def validate_scan_state_v2(state: Mapping[str, Any]) -> dict[str, Any]:
             data,
             base_fields,
             "candidate scan state",
-            optional={"baseline_precondition"},
+            optional={"baseline_precondition", "scanner_version"},
         )
     elif role == "committed":
         _require_exact_keys(
@@ -1164,10 +1250,23 @@ def validate_scan_state_v2(state: Mapping[str, Any]) -> dict[str, Any]:
                 "state_path",
                 "baseline_precondition",
                 "manifest_generation_id",
+                "scanner_version",
+                "doc_hash_cache",
             },
         )
     else:
         raise ScanStateError("state_role must be 'candidate' or 'committed'")
+
+    if "scanner_version" in data:
+        scanner_ver = data["scanner_version"]
+        if not isinstance(scanner_ver, str) or not scanner_ver.strip():
+            raise ScanStateError("scanner_version must be a non-empty string")
+    if "doc_hash_cache" in data:
+        cache_obj = _require_mapping(data["doc_hash_cache"], "doc_hash_cache")
+        for doc_key, doc_hash in cache_obj.items():
+            if not isinstance(doc_key, str) or not doc_key:
+                raise ScanStateError("doc_hash_cache keys must be non-empty strings")
+            _require_sha256(doc_hash, f"doc_hash_cache[{doc_key!r}]")
 
     schema_version = data.get("schema_version")
     if type(schema_version) is not int or schema_version != SCAN_STATE_SCHEMA_VERSION:
@@ -1698,7 +1797,10 @@ def build_candidate_state(
 ) -> dict[str, Any]:
     """Scan ``root`` and build a complete, root-bound schema-v2 candidate."""
 
-    scan = _scan_tree(root)
+    mtime_cache = (
+        None if (previous is None or force_full) else _extract_mtime_cache(previous)
+    )
+    scan = _scan_tree(root, mtime_cache=mtime_cache)
     resolved_root = Path(scan["root"])
     identity = _project_identity(resolved_root)
     normalized_previous: Mapping[str, Any] | None = None
@@ -1791,6 +1893,7 @@ def build_candidate_state(
 
     candidate = {
         "schema_version": SCAN_STATE_SCHEMA_VERSION,
+        "scanner_version": SCANNER_VERSION,
         "kind": SCAN_STATE_KIND,
         "state_role": "candidate",
         "producer": copy.deepcopy(SCAN_STATE_PRODUCER),
