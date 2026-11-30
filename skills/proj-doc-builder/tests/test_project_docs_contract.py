@@ -535,7 +535,10 @@ def test_manifest_v2_roundtrip_and_stable_generation(tmp_path: Path) -> None:
     second = contract.build_manifest(root, last_synced=SYNCED_2)
 
     assert first["schema_version"] == 2
-    assert first["producer"] == {"name": "proj-doc-builder", "version": "4.0"}
+    assert first["producer"] == {
+        "name": contract.DEFAULT_PRODUCER_NAME,
+        "version": contract.DEFAULT_PRODUCER_VERSION,
+    }
     assert first["docs_root"] == "project_docs"
     assert first["total"] == 2
     assert first["depth_counts"] == {"0": 1, "1": 1}

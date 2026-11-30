@@ -35,7 +35,7 @@ EXCLUDE_NAMES = set(proj_doc_config.DEFAULT_EXCLUDE_NAMES)
 
 MAX_DEPTH = 8
 SCAN_STATE_SCHEMA_VERSION = 2
-SCANNER_VERSION = "2.2"
+SCANNER_VERSION = "2.3"
 SCAN_STATE_KIND = "proj-doc-builder-directory-scan"
 SCAN_STATE_PRODUCER = {"name": "proj-doc-builder.scan_dirs", "version": "2.1"}
 DEFAULT_STATE_RELATIVE_PATH = Path("project_docs") / "_scan_state.json"
@@ -266,13 +266,6 @@ def _file_snapshot(
     if not stat.S_ISREG(before.st_mode):
         raise ScanError(f"direct entry is not a regular file: {entry.path}")
 
-    try:
-        resolved_before = path.resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise ScanError(f"cannot resolve direct file {entry.path}: {exc}") from exc
-    if not _is_within_root(resolved_before, root):
-        raise ScanError(f"direct file resolves outside the scan root: {entry.path}")
-
     if mtime_cache is not None:
         cached = mtime_cache.get((rel_dir, entry.name))
         if cached is not None:
@@ -281,6 +274,10 @@ def _file_snapshot(
                 int(before.st_size) == cached_size
                 and _mtime_ns(before) == cached_mtime_ns
             ):
+                # Cache hit: bytes are identical to a previously hashed copy.
+                # A non-reparse regular file physically inside a directory the
+                # walker already verified cannot escape the scan root, so the
+                # expensive ``resolve(strict=True)`` is unnecessary here.
                 return {
                     "name": entry.name,
                     "path": entry.name,
@@ -289,6 +286,13 @@ def _file_snapshot(
                     "mtime_ns": cached_mtime_ns,
                     "sha256": cached_sha256,
                 }
+
+    try:
+        resolved_before = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ScanError(f"cannot resolve direct file {entry.path}: {exc}") from exc
+    if not _is_within_root(resolved_before, root):
+        raise ScanError(f"direct file resolves outside the scan root: {entry.path}")
 
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -358,6 +362,57 @@ def _file_snapshot(
 def _fingerprint(value: Any) -> str:
     payload = contract.stable_json_dumps(value).encode("utf-8")
     return contract.sha256_bytes(payload)
+
+
+def _content_only_payload(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Content-only canonical payload for directory fingerprints.
+
+    Excludes ``mtime_ns``/``path``/``file_type`` so that ``touch`` (an mtime-only
+    change with identical bytes and sha256) keeps the fingerprint unchanged.
+    """
+    files = []
+    for info in snapshot.get("files", []) or []:
+        if not isinstance(info, Mapping):
+            continue
+        files.append(
+            {
+                "name": str(info.get("name", "")),
+                "size": int(info.get("size", 0) or 0),
+                "sha256": str(info.get("sha256", "")),
+            }
+        )
+    files.sort(key=lambda value: (value["name"].casefold(), value["name"]))
+    skipped = []
+    for entry in snapshot.get("skipped_directories", []) or []:
+        if isinstance(entry, Mapping):
+            skipped.append(
+                {
+                    "name": str(entry.get("name", "")),
+                    "kind": str(entry.get("kind", "")),
+                    "reason": str(entry.get("reason", "")),
+                    "target": str(entry.get("target", "")),
+                }
+            )
+    skipped.sort(key=lambda value: (value["name"].casefold(), value["name"]))
+    child_directories = sorted(
+        str(name) for name in (snapshot.get("child_directories", []) or [])
+    )
+    return {
+        "files": files,
+        "child_directories": child_directories,
+        "is_boundary": bool(snapshot.get("is_boundary", False)),
+        "skipped_directories": skipped,
+    }
+
+
+def _directory_fingerprint(snapshot: Mapping[str, Any]) -> str:
+    """Content-only directory fingerprint (G7).
+
+    A legacy full-snapshot fingerprint is still accepted by the state validator
+    when reading previously committed states, so existing states migrate without
+    a forced re-scan.
+    """
+    return _fingerprint(_content_only_payload(snapshot))
 
 
 def _directory_sort_key(record: Mapping[str, Any]) -> tuple[int, str, str]:
@@ -614,7 +669,7 @@ def _scan_tree_once(
             "is_empty": file_count == 0
             or (file_count == 1 and "__init__.py" in visible_names),
             "snapshot": snapshot,
-            "fingerprint": _fingerprint(snapshot),
+            "fingerprint": _directory_fingerprint(snapshot),
         }
         directories.append(record)
 
@@ -712,35 +767,163 @@ def _extract_mtime_cache(
     return cache or None
 
 
+def _scan_result_mtime_cache(
+    scan: Mapping[str, Any],
+) -> dict[tuple[str, str], tuple[int, int, str]]:
+    """Build a ``(rel_dir, name) -> (size, mtime_ns, sha256)`` cache from a scan
+    result so the next pass can reuse sha256 for unchanged files (G6).
+    """
+    cache: dict[tuple[str, str], tuple[int, int, str]] = {}
+    for record in scan.get("directories", []) or []:
+        if not isinstance(record, Mapping):
+            continue
+        rel_dir = record.get("path")
+        snapshot = record.get("snapshot")
+        if not isinstance(rel_dir, str) or not isinstance(snapshot, Mapping):
+            continue
+        for file_info in snapshot.get("files", []) or []:
+            if not isinstance(file_info, Mapping):
+                continue
+            name = file_info.get("name")
+            size = file_info.get("size")
+            mtime_ns = file_info.get("mtime_ns")
+            sha256 = file_info.get("sha256")
+            if (
+                isinstance(name, str)
+                and type(size) is int
+                and type(mtime_ns) is int
+                and isinstance(sha256, str)
+                and _SHA256_RE.match(sha256)
+            ):
+                cache[(rel_dir, name)] = (size, mtime_ns, sha256)
+    return cache or {}
+
+
+def _content_sha256(entry: Mapping[str, Any]) -> str:
+    """Content identity of one snapshot file entry (mtime-independent)."""
+
+    return str(entry.get("sha256") or "")
+
+
+def _scan_drift_summary(previous: Mapping[str, Any], current: Mapping[str, Any]) -> str:
+    """Human-readable diff between two scan results for unstable-tree errors (G9)."""
+    prev_dirs = {
+        str(r.get("path", "")): r
+        for r in (previous.get("directories", []) or [])
+        if isinstance(r, Mapping)
+    }
+    curr_dirs = {
+        str(r.get("path", "")): r
+        for r in (current.get("directories", []) or [])
+        if isinstance(r, Mapping)
+    }
+    notes: list[str] = []
+    for path in sorted(set(curr_dirs) - set(prev_dirs)):
+        notes.append(f"+{path}")
+        if len(notes) >= 5:
+            break
+    for path in sorted(set(prev_dirs) - set(curr_dirs)):
+        notes.append(f"-{path}")
+        if len(notes) >= 5:
+            break
+    for path in sorted(set(prev_dirs) & set(curr_dirs)):
+        if notes and len(notes) >= 5:
+            break
+        prev_files = {
+            str(f.get("name", "")): f
+            for f in (prev_dirs[path].get("snapshot", {}) or {}).get("files", []) or []
+            if isinstance(f, Mapping) and isinstance(f.get("name"), str)
+        }
+        curr_files = {
+            str(f.get("name", "")): f
+            for f in (curr_dirs[path].get("snapshot", {}) or {}).get("files", []) or []
+            if isinstance(f, Mapping) and isinstance(f.get("name"), str)
+        }
+        added = sorted(set(curr_files) - set(prev_files))
+        removed = sorted(set(prev_files) - set(curr_files))
+        changed = sorted(
+            name
+            for name in (set(prev_files) & set(curr_files))
+            if _content_sha256(prev_files[name]) != _content_sha256(curr_files[name])
+        )
+        if added or removed or changed:
+            parts: list[str] = []
+            if added:
+                parts.append(f"added: {','.join(added)}")
+            if removed:
+                parts.append(f"removed: {','.join(removed)}")
+            if changed:
+                parts.append(f"changed: {','.join(changed)}")
+            notes.append(f"~{path} ({'; '.join(parts)})")
+    return "; ".join(notes) if notes else "no directory-level diff detected"
+
+
+def _scan_stability_view(scan: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    """Content-only view used to decide whether two passes agree (G7/G9).
+
+    Comparing raw records would include ``mtime_ns``, so a file merely touched
+    between the two passes (editor save, ``svn update``, a build tool rewriting
+    an identical file) would make the tree look unstable forever.  Only content
+    identity may decide stability; genuine content changes still differ here and
+    are reported by :func:`_scan_drift_summary`.
+    """
+
+    directories = []
+    for record in scan.get("directories", []) or []:
+        if not isinstance(record, Mapping):
+            continue
+        snapshot = record.get("snapshot")
+        payload = _content_only_payload(snapshot) if isinstance(snapshot, Mapping) else None
+        directories.append((str(record.get("path", "")), _fingerprint(payload)))
+    directories.sort()
+    return (
+        directories,
+        sorted(str(item) for item in (scan.get("skipped_directories") or [])),
+        sorted(
+            (str(item.get("path", "")), str(item.get("reason", "")))
+            for item in (scan.get("unknown_scopes") or [])
+            if isinstance(item, Mapping)
+        ),
+    )
+
+
 def _scan_tree(
     root: str | os.PathLike[str],
     *,
     mtime_cache: Mapping[tuple[str, str], tuple[int, int, str]] | None = None,
 ) -> dict[str, Any]:
-    """Require two consecutive equal full scans or fail after bounded retries."""
+    """Require two consecutive equal full scans or fail after bounded retries.
 
+    Pass *N+1* reuses the mtime cache built from pass *N* so unchanged files
+    skip sha256 hashing (G6). When the tree never stabilises, the error includes
+    a directory-level diff between the final two passes (G9).
+    """
     resolved_root = _resolved_root(root)
     max_workers = min(32, (os.cpu_count() or 4) * 4)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         previous: dict[str, Any] | None = None
+        active_cache = mtime_cache
+        drift = ""
         for pass_index in range(_STABLE_SCAN_MAX_PASSES):
             current = _scan_tree_once(
                 resolved_root,
                 executor=executor,
-                mtime_cache=mtime_cache,
+                mtime_cache=active_cache,
             )
-            if (
-                previous is not None
-                and previous["directories"] == current["directories"]
-                and previous["skipped_directories"] == current["skipped_directories"]
-                and previous["unknown_scopes"] == current["unknown_scopes"]
-            ):
-                return current
+            if previous is not None:
+                if _scan_stability_view(previous) == _scan_stability_view(current):
+                    return current
+                # Keep the diff of the final two passes: the loop rebinds
+                # ``previous`` below, so computing this after the loop would
+                # compare a scan with itself and always report "no diff".
+                drift = _scan_drift_summary(previous, current)
             previous = current
+            active_cache = _scan_result_mtime_cache(current)
             _scan_fault(f"after-pass-{pass_index + 1}", resolved_root)
+        detail = f"; drifting: {drift}" if drift else ""
         raise ScanError(
             f"source tree did not reach a stable two-pass snapshot after "
-            f"{_STABLE_SCAN_MAX_PASSES} passes"
+            f"{_STABLE_SCAN_MAX_PASSES} passes{detail}"
         )
 
 
@@ -1000,7 +1183,10 @@ def _validate_directory_snapshot(record: Mapping[str, Any], field: str) -> str:
             )
 
     fingerprint = _require_sha256(record.get("fingerprint"), f"{field}.fingerprint")
-    if fingerprint != _fingerprint(dict(snapshot)):
+    if fingerprint not in (
+        _directory_fingerprint(dict(snapshot)),
+        _fingerprint(dict(snapshot)),
+    ):
         raise ScanStateError(f"{field}.fingerprint does not match its snapshot")
     return path
 
@@ -1551,7 +1737,10 @@ def _migrate_legacy_v2_state(
         if record_snapshot is not None or record_fingerprint is not None:
             if not isinstance(record_snapshot, Mapping):
                 raise ScanStateError(f"{field}.snapshot must be an object")
-            if record_fingerprint != _fingerprint(dict(record_snapshot)):
+            if record_fingerprint not in (
+                _directory_fingerprint(dict(record_snapshot)),
+                _fingerprint(dict(record_snapshot)),
+            ):
                 raise ScanStateError(f"{field}.fingerprint does not match snapshot")
     if data.get("snapshot_fingerprint") != _fingerprint(dict(snapshot)):
         raise ScanStateError("legacy v2 snapshot_fingerprint does not match snapshot")
@@ -1729,10 +1918,29 @@ def _scope_covers(path: str, scope: Mapping[str, str]) -> bool:
     return len(candidate_parts) > len(scope_parts)
 
 
+def _previous_fingerprint(record: Mapping[str, Any]) -> str | None:
+    """Recompute a baseline directory fingerprint with the current algorithm (G7).
+
+    Legacy states stored a fingerprint that included ``mtime_ns``. Recomputing
+    from the stored snapshot keeps content-identical directories ``unchanged``
+    across a scanner upgrade instead of flagging the whole tree as modified.
+    """
+    snapshot = record.get("snapshot")
+    if isinstance(snapshot, Mapping) and isinstance(snapshot.get("files"), list):
+        try:
+            return _directory_fingerprint(snapshot)
+        except Exception:  # pragma: no cover - defensive fallback to stored value
+            pass
+    stored = record.get("fingerprint")
+    return stored if isinstance(stored, str) else None
+
+
 def _classify(
     current: Sequence[Mapping[str, Any]],
     previous: Sequence[Mapping[str, Any]],
     unknown_scopes: Sequence[Mapping[str, str]],
+    *,
+    content_only_compare: bool = True,
 ) -> tuple[dict[str, list[str]], dict[str, dict[str, Any]]]:
     current_map = {
         str(record["path"]).casefold(): (str(record["path"]), record)
@@ -1758,8 +1966,10 @@ def _classify(
             change = "new"
         elif (
             old_path == path
-            and isinstance(old.get("fingerprint"), str)
-            and old.get("fingerprint") == record.get("fingerprint")
+            and (
+                (_previous_fingerprint(old) if content_only_compare else old.get("fingerprint"))
+                == record.get("fingerprint")
+            )
         ):
             change = "unchanged"
         else:
@@ -1833,10 +2043,18 @@ def build_candidate_state(
 
     comparison_previous = None if force_full else normalized_previous
     previous_records = _state_records(comparison_previous)
+    # Legacy/migrated states are re-audited on purpose: their fingerprints were
+    # produced by an older contract, so a content-only comparison would silently
+    # mark them unchanged and skip the refresh the migration is meant to force.
+    content_only_compare = (
+        comparison_previous is not None
+        and comparison_previous.get("schema_version") == SCAN_STATE_SCHEMA_VERSION
+    )
     changes, classified = _classify(
         scan["directories"],
         previous_records,
         scan["unknown_scopes"],
+        content_only_compare=content_only_compare,
     )
     mode = "incremental" if incremental and not force_full else "full"
     if mode == "incremental":

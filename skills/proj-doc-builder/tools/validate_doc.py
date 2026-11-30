@@ -15,6 +15,7 @@ import concurrent.futures
 import functools
 import os
 import re
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -59,6 +60,11 @@ BANNED_WORDS = [
     "规范化的接口抽象",
     "高可用与高一致性",
     "接受全流程自动化测试与验证",
+    "范围内的具体实现或资料",
+    "向上承接上级模块调度",
+    "输出对应的代码或数据产物",
+    "承载该子模块的具体实现",
+    "提供目录归属、公共基础设施与配置支撑",
 ]
 DEFAULT_ARCHITECTURE_TERMS = (
     "子系统",
@@ -87,7 +93,7 @@ DEFAULT_RELATION_TERMS = (
     "导出",
     "被",
 )
-STATUS_ICONS = ("✅", "🔶", "⬜")
+STATUS_ICONS = ("✅", "🔶", "⬜", "📦", "❓")
 # Kept for callers that imported this historical module-level constant.
 PY_EXTENSIONS = {".py", ".pyx", ".pyi"}
 EXCLUDED_SOURCE_DIRS = set(proj_doc_config.DEFAULT_EXCLUDE_NAMES)
@@ -160,12 +166,52 @@ def _strip_markdown(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+_ABBREVIATION_DOT_RE = re.compile(
+    r"\b(?:e\.g|i\.e|et\s+al|etc|vs|fig|sec|no|dr|mr|mrs|ms|prof|inc|ltd|cf|approx|ref|vol|ch|pp)\.(?=\s|$|[）\)\"\'”’])",
+    re.IGNORECASE,
+)
+_INTERNAL_DOT_RE = re.compile(r"(?<=[A-Za-z0-9_])\.(?=[A-Za-z0-9_])")
+_URL_SCHEME_STRIP_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
+_WINDOWS_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9+._-])[A-Za-z]:(?:\\|/(?!/))[^\s`\"'<>|)]*"
+)
+
+
 def _sentence_count(text: str) -> int:
     clean = _strip_markdown(text)
     if not clean:
         return 0
-    fragments = re.split(r"(?:[。！？!?]+|(?<!\d)\.(?!\d)(?=\s|$|[）\)\"\'”’]))", clean)
+    protected = _ABBREVIATION_DOT_RE.sub(
+        lambda m: m.group(0).replace(".", "\uE000"), clean
+    )
+    protected = _INTERNAL_DOT_RE.sub("\uE000", protected)
+    fragments = re.split(r"(?:[。！？!?]+|\.(?=\s|$|[）\)\"\'”’]))", protected)
     return sum(1 for fragment in fragments if re.search(r"[\w㐀-鿿]", fragment))
+
+
+def _absolute_path_advisories(content: str, *, max_items: int = 5) -> list[dict[str, Any]]:
+    """Detect host-specific Windows drive absolute paths in document body (D1)."""
+
+    advisories: list[dict[str, Any]] = []
+    for line_number, line in enumerate(content.splitlines(), 1):
+        stripped = _URL_SCHEME_STRIP_RE.sub(" ", line)
+        for match in _WINDOWS_ABS_PATH_RE.finditer(stripped):
+            matched = match.group(0)
+            advisories.append(
+                {
+                    "code": "absolute-path-in-body",
+                    "severity": "advisory",
+                    "line": line_number,
+                    "match": matched,
+                    "message": (
+                        f"文档体第 {line_number} 行包含宿主机绝对路径 {matched!r}，"
+                        "建议改用项目相对路径"
+                    ),
+                }
+            )
+            if len(advisories) >= max_items:
+                return advisories
+    return advisories
 
 
 def _split_table_cells(line: str) -> tuple[str, ...] | None:
@@ -277,6 +323,22 @@ def _resolve_directory(value: str | os.PathLike[str], label: str) -> Path:
     if not resolved.is_dir():
         raise PathValidationError(f"{label}不是目录: {raw}")
     return resolved
+
+
+def _entry_is_link_like(entry: os.DirEntry[str]) -> bool:
+    """True when a directory entry may redirect elsewhere (symlink/reparse point).
+
+    Plain entries inside an already-resolved directory cannot escape the project
+    root, so callers may skip the expensive ``resolve(strict=True)`` for them.
+    """
+    if entry.is_symlink():
+        return True
+    try:
+        info = entry.stat(follow_symlinks=False)
+    except OSError:
+        return True  # be conservative: an unreadable entry needs the full check
+    attributes = getattr(info, "st_file_attributes", 0)
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
 
 
 def _infer_docs_root(candidate: Path) -> Path:
@@ -411,17 +473,28 @@ def _source_inventory(
         name = entry.name
         if name.startswith("."):
             continue
-        try:
-            resolved = entry.resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
-            raise PathValidationError(f"源目录项不可解析: {entry}") from exc
-        if not _is_below(resolved, project_root):
-            raise PathValidationError(f"源目录项越过项目根目录: {entry}")
-        if resolved.is_file():
+        # ``source_dir`` is already resolved and verified to sit under
+        # ``project_root``; a plain entry (neither symlink nor reparse point)
+        # therefore cannot escape the project, so the per-entry
+        # ``resolve(strict=True)`` syscall is only needed for link-like entries.
+        if _entry_is_link_like(entry):
+            try:
+                resolved = entry.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise PathValidationError(f"源目录项不可解析: {entry}") from exc
+            if not _is_below(resolved, project_root):
+                raise PathValidationError(f"源目录项越过项目根目录: {entry}")
+            is_file = resolved.is_file()
+            is_dir = resolved.is_dir()
+        else:
+            resolved = source_dir / name
+            is_file = entry.is_file()
+            is_dir = entry.is_dir()
+        if is_file:
             if source_dir == project_root and name.casefold() == "claude.md":
                 continue
             files.append(name)
-        elif resolved.is_dir():
+        elif is_dir:
             rel_posix = resolved.relative_to(project_root).as_posix()
             if name not in EXCLUDED_SOURCE_DIRS and not proj_doc_config.should_exclude_directory(
                 name,
@@ -1308,6 +1381,7 @@ def _critical_result(
         "na": len(checks),
         "known_issue_count": 0,
         "known_issues": [],
+        "advisories": [],
         "critical_failed": 1,
         "critical": True,
         "qualified": False,
@@ -1378,6 +1452,7 @@ def validate_doc(
         )
 
     critical_errors = _invalid_link_errors(content, context)
+    advisories = _absolute_path_advisories(content)
     expected_rules = context.project_config.validation.expected_failures
     doc_rel_folded = context.doc_relative.casefold()
     results: list[dict[str, Any]] = []
@@ -1454,6 +1529,7 @@ def validate_doc(
         "na": na_count,
         "known_issue_count": known_issue_count,
         "known_issues": known_issues,
+        "advisories": advisories,
         "critical_failed": critical_failed,
         "critical": critical_failed > 0,
         "qualified": qualified,

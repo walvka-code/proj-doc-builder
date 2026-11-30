@@ -8,7 +8,7 @@ description: >
   以及「发现漂移要登记而不是粉饰」的纪律。
   Triggers: "同步文档", "project_docs", "文档树", "CLAUDE.md", "generate docs",
   "sync docs", "validate docs", "文档漂移", "权威顺序", "索引不是权威"
-version: "4.0"
+version: "4.4"
 disable-model-invocation: false
 user-invocable: true
 allowed-tools:
@@ -19,7 +19,7 @@ allowed-tools:
   - Grep
 ---
 
-# proj_doc_builder v4.0 — 分阶段生成与确定性发布
+# proj_doc_builder v4.4 — 分阶段生成与确定性发布
 
 > **路径约定（必读）**：下文 `<skill-dir>` 指本 `SKILL.md` 所在目录的**绝对路径**——
 > 技能加载结果里的 `Base directory for this skill` 就是它。所有命令都在**项目根**执行，
@@ -61,7 +61,8 @@ allowed-tools:
 | `<skill-dir>/tools/normalize_markers.py` | 仅规范化可精确识别的历史损坏 marker |
 | `<skill-dir>/tools/claude_doc_index.py` | 只从候选 manifest 生成 `doc-tree-instruction` |
 | `<skill-dir>/tools/phase4_exit.py` | fail-closed 报告、显式 quarantine、receipt restore 和持久 journal recovery；不删除活动文档 |
-| `<skill-dir>/tools/sync_project_docs.py` | staging、闸门、统一根锁、发布与回滚的唯一协调器 |
+| `<skill-dir>/tools/sync_project_docs.py` | staging、闸门、统一根锁、发布、自动备份回滚（`--restore`）、单文档重生成（`--regenerate`）与排除建议（`--suggest-excludes`）的唯一协调器 |
+| `<skill-dir>/tools/gen_docs_from_scaffold.py` | 消费 `--scaffold-dump` JSON 的内置参考批量生成器，打通 `init → scaffold-dump → gen → apply` 四步流程 |
 | `<skill-dir>/tools/load_docs.py` | 加载器（只读）：先校验 manifest 与文档完全一致，再输出工程概览或单份文档/单节——给新对话一个入口 |
 
 详细规则见 `references/`。
@@ -115,6 +116,7 @@ python "<skill-dir>/tools/sync_project_docs.py" . --dry-run --diff --summary
 - `scan.changes`：`new/modified/deleted/unchanged/unknown`（若 `scan.scanner_version_changed == true`，旧基线升级不触发全量 strict 重写，改为 `needs_audit` 轻量核验）；
 - `scan.worklist.directories`：本轮需生成或复核的源码目录；
 - `scan.worklist.scaffold`：包含校验器同口径的 `recommended_profile`、`profile_basis`、`inventory_files`、`inventory_subdirs`、`is_boundary` 与 `precomputed_links`（大仓库批量生成见 `references/batch-generation.md`）；
+- 配合 `--scaffold-dump` 时每条 `direct_files[]` 还带 `facts`（`kind` / `lines` / `symbols` / `keys` / `headings` / `first_line`），生成器据此写"关键内容"而不必猜文件名；普通 dry-run 报告里不含 `facts`，避免撑大输出；
 - `scan.candidate_generation_id`：candidate 绑定；
 - `validation.by_check`：按检查项 1–9 聚合的失败计数；
 - `validation.blocking_failures`：变化文档的阻断错误；
@@ -125,6 +127,26 @@ python "<skill-dir>/tools/sync_project_docs.py" . --dry-run --diff --summary
 - `planned_writes`。
 
 scanner 使用直接普通文件 SHA-256；相同 size/mtime 的内容变化也会进入 `modified`。boundary 后代和其他 unknown scope 不得被当成删除依据。
+
+**指纹与增量语义（v4.3）**：
+
+- 目录指纹只覆盖**内容**（文件名 + 大小 + SHA-256 + 子目录名 + 边界标志 + 跳过项），**不含 mtime/path**。仅触碰时间戳（`touch`、编辑器重存、`svn update` 改时间）不会产生 `modified`。
+- `scan.changes` 旁边提供 `change_attribution`：逐目录给出 `added` / `removed` / `modified` 的**具体文件名**，可直接回答"这个目录到底改了什么"，无需再逐文件比对。
+- 扫描需要连续两遍结果一致；不稳定时错误消息附带 `drifting: <目录级 diff>`，直接指出是哪几个目录在两遍之间变化（活跃开发时常见）。
+- 大仓库可开 `[scan] use_mtime_cache = true`：复用上次 committed state 里同一 `(size, mtime)` 的 SHA-256，638 目录扫描 17s → 5s。**代价**：无法侦测「大小与 mtime 完全相同、仅内容被替换」的修改（默认关闭，因为它牺牲的正是这条保证）。
+
+**校验范围（v4.3）**：
+
+- `--apply` 成功发布后会在 `project_docs/.quarantine/backup-<generation>/` 留一份自动备份，按 `[publish] max_history_entries`（默认 10）自动清理最旧的；`--restore [GENERATION_ID]` 可整体回退。
+- 增量运行默认只重新校验**本轮变更目录**对应的文档（`validation.scope = "changed-directories"`，`unchecked_count` 给出跳过数）：未变目录的文档在上次变更时已校验过。
+- `--full` 强制校验全部文档（`scope = "all-documents"`），并要求全量文件清单审计，是发布前的终审档位。
+- 环境在两次运行之间被其他进程改写（并行开发、CI）时，用 `--full`，不要依赖增量结论。
+
+**锁域留存与 `--prune-locks`（v4.4）**：
+
+- 锁目录 `%TEMP%/proj-doc-builder-locks/` 在大项目长期使用后会堆积数千个 `<digest>.lock`、`.publish-history-*`、`.publish-transaction.json`，使列目录变慢、浪费 temp 空间。
+- `--prune-locks` 清理它：`.lock` 文件先探测是否被进程持有（持有则保留并计入 `in_use`），未持有且超过 `stale_lock_hours`（默认 1h）才删；`.publish-history-*` 按 digest 分组只保留最新 `history_keep` 个（默认 20）；`journal` 与 `artifacts` 超过 `max_age_hours`（默认 168h）才删，给 `--recover` 留窗口。
+- `--apply` 成功后会自动跑一次清理（仅 housekeeping，失败只加 `warning`，绝不阻断发布）。也可单独运行 `--prune-locks --dry-run` 预览。
 
 ## Phase 2：生成或更新变化文档
 

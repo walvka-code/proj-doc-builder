@@ -10,12 +10,15 @@ is the default; project files are changed only when ``--apply`` is explicit.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import concurrent.futures
 import copy
 import difflib
+import json
 import os
 import posixpath
+import re
 import shutil
 import stat
 import sys
@@ -491,6 +494,28 @@ def _load_current_manifest(
         return None, captured
 
 
+def _parse_previous_manifest_for_inheritance(
+    current_manifest: Mapping[str, Any] | None,
+    current_manifest_bytes: bytes | None,
+) -> Mapping[str, Any] | None:
+    """Return a mapping with a files list for doc_contract_version inheritance (A1)."""
+
+    if isinstance(current_manifest, Mapping):
+        return current_manifest
+    if current_manifest_bytes is None:
+        return None
+    try:
+        parsed = contract.parse_json_strict(
+            current_manifest_bytes.decode("utf-8", errors="strict"),
+            source="previous_manifest",
+        )
+    except (UnicodeDecodeError, contract.ProjectDocsContractError, ValueError):
+        return None
+    if isinstance(parsed, Mapping) and isinstance(parsed.get("files"), list):
+        return parsed
+    return None
+
+
 def _select_manifest(
     paths: ProjectPaths,
     stage_docs: Path,
@@ -498,10 +523,15 @@ def _select_manifest(
     current_manifest: Mapping[str, Any] | None,
     current_manifest_bytes: bytes | None,
 ) -> tuple[dict[str, Any], bool, str | None, int | None]:
+    previous_for_inheritance = _parse_previous_manifest_for_inheritance(
+        current_manifest,
+        current_manifest_bytes,
+    )
     candidate = contract.build_manifest(
         stage_docs,
         last_synced=run_timestamp,
         docs_root_label=paths.docs_root.name,
+        previous_manifest=previous_for_inheritance,
     )
     current_generation: str | None = None
     current_schema: int | None = None
@@ -723,15 +753,32 @@ def _validate_documents(
     *,
     project_config: proj_doc_config.ProjectDocConfig | None = None,
     previous_state: Mapping[str, Any] | None = None,
+    subset: set[str] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
-    entries = [dict(entry) for entry in manifest["files"]]
-    by_folded_path = {entry["path"].casefold(): entry for entry in entries}
+    all_entries = [dict(entry) for entry in manifest["files"]]
+    by_folded_path = {entry["path"].casefold(): entry for entry in all_entries}
     strict_paths = _strict_document_paths(scan_candidate, previous_state=previous_state)
     blocking: list[dict[str, Any]] = []
     audit_failures: list[dict[str, Any]] = []
     known_issues: list[dict[str, Any]] = []
+    advisories_list: list[dict[str, Any]] = []
     by_check: dict[str, int] = {str(check_id): 0 for check_id in range(1, 10)}
     skipped_missing_source: list[str] = []
+    unchecked: list[str] = []
+    entries = all_entries
+    # Incremental runs only revalidate documents whose source directory changed;
+    # the rest were validated when their directory last changed, and `--full`
+    # re-checks every document.  Strict (changed) paths are always validated.
+    if subset is not None:
+        kept: list[dict[str, Any]] = []
+        for entry in all_entries:
+            folded = entry["path"].casefold()
+            source_key = "" if folded == "index.md" else entry["path"][:-3].casefold()
+            if source_key in subset or folded in strict_paths:
+                kept.append(entry)
+            else:
+                unchecked.append(entry["path"])
+        entries = kept
 
     for strict_path in sorted(strict_paths):
         if strict_path not in by_folded_path:
@@ -745,12 +792,12 @@ def _validate_documents(
 
     def _validate_one(
         entry: dict[str, Any],
-    ) -> tuple[str, bool, dict[str, Any] | None, list[dict[str, Any]]]:
+    ) -> tuple[str, bool, dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
         relative = entry["path"]
         source_relative = "" if relative.casefold() == "index.md" else relative[:-3]
         folded_source = source_relative.casefold()
         if folded_source not in virtual_inventories:
-            return relative, True, None, []
+            return relative, True, None, [], []
         source_dir = source_snapshot_root.joinpath(
             *PurePosixPath(source_relative).parts
         )
@@ -764,6 +811,7 @@ def _validate_documents(
             project_config=project_config,
         )
         doc_known = list(result.get("known_issues") or [])
+        doc_advisories = list(result.get("advisories") or [])
         summary = None
         if result["failed"] or result["error_code"] is not None:
             summary = {
@@ -775,7 +823,7 @@ def _validate_documents(
                 "error": result["error"],
                 "failed_checks": _compact_failed_checks(result),
             }
-        return relative, False, summary, doc_known
+        return relative, False, summary, doc_known, doc_advisories
 
     if len(entries) > 1:
         max_workers = min(32, (os.cpu_count() or 4) * 4)
@@ -784,12 +832,14 @@ def _validate_documents(
     else:
         validation_results = [_validate_one(entry) for entry in entries]
 
-    for relative, is_skipped, summary, doc_known in validation_results:
+    for relative, is_skipped, summary, doc_known, doc_advisories in validation_results:
         if is_skipped:
             skipped_missing_source.append(relative)
             continue
         if doc_known:
             known_issues.append({"path": relative, "issues": doc_known})
+        if doc_advisories:
+            advisories_list.append({"path": relative, "advisories": doc_advisories})
         if summary is not None:
             for failed_check in summary.get("failed_checks", []):
                 cid = str(failed_check.get("id", ""))
@@ -802,6 +852,7 @@ def _validate_documents(
     audit_failures.sort(key=lambda item: item["path"])
     blocking.sort(key=lambda item: item["path"])
     known_issues.sort(key=lambda item: item["path"])
+    advisories_list.sort(key=lambda item: item["path"])
     skipped_missing_source.sort()
     report = {
         "strict_mode_enabled": bool(strict_paths),
@@ -812,9 +863,21 @@ def _validate_documents(
         "audit_failures": audit_failures,
         "known_issue_count": sum(len(item["issues"]) for item in known_issues),
         "known_issues": known_issues,
+        "advisory_count": sum(len(item["advisories"]) for item in advisories_list),
+        "advisories": advisories_list,
         "blocking_failure_count": len(blocking),
         "blocking_failures": blocking,
         "skipped_missing_source": skipped_missing_source,
+        "scope": "changed-directories" if subset is not None else "all-documents",
+        "unchecked_count": len(unchecked),
+        "scope_note": (
+            None
+            if subset is None
+            else (
+                "仅校验本轮变更目录对应的文档；未变目录沿用上次校验结果。"
+                "需要复核全部文档（例如手工改过文档或环境被其他进程改写）时用 --full。"
+            )
+        ),
     }
     errors = [
         {
@@ -3133,6 +3196,19 @@ def _prepare(
     source_snapshot_root = stage_docs.parent
     virtual_inventories = _extract_virtual_source_inventories(scan_candidate)
     source_inventory = _phase4_source_inventory(scan_candidate)
+    validation_subset: set[str] | None = None
+    if not force_full:
+        scan_changes = (
+            scan_candidate.get("changes")
+            if isinstance(scan_candidate.get("changes"), Mapping)
+            else {}
+        )
+        touched = [
+            str(path).casefold()
+            for key in ("new", "modified")
+            for path in (scan_changes.get(key) or [])
+        ]
+        validation_subset = set(touched)
     validation, validation_errors = _validate_documents(
         source_snapshot_root,
         virtual_inventories,
@@ -3141,6 +3217,7 @@ def _prepare(
         scan_candidate,
         project_config=project_config,
         previous_state=previous_state,
+        subset=validation_subset,
     )
     broken_count, broken, inbound_links, invalid_links = (
         link_check.check_links_with_graph(stage_docs)
@@ -3276,17 +3353,17 @@ def _build_worklist_scaffold(prepared: PreparedSync) -> list[dict[str, Any]]:
             "children": [],
         }
 
-        # Parent doc link
-        parent_path = posixpath.dirname(path) if path else ""
-        if parent_path:
-            parent_doc = f"{parent_path}.md"
+        # Parent doc link (depth-1 directories link back to project_docs/index.md)
+        if path:
+            parent_path = posixpath.dirname(path)
+            parent_doc = f"{parent_path}.md" if parent_path else "index.md"
             try:
                 link = contract.compute_relative_doc_link(
                     doc_relative, parent_doc, docs_root
                 )
                 precomputed_links["parent"] = {
                     "path": parent_path,
-                    "doc_path": f"project_docs/{parent_path}.md",
+                    "doc_path": f"project_docs/{parent_doc}",
                     "relative_link": link,
                 }
             except Exception:
@@ -3355,6 +3432,131 @@ def _build_worklist_scaffold(prepared: PreparedSync) -> list[dict[str, Any]]:
     return scaffold
 
 
+def _read_text_sample(path: Path, limit: int = 262144) -> str | None:
+    """Read up to ``limit`` bytes as UTF-8 text; ``None`` for binary/oversized."""
+
+    try:
+        with open(path, "rb") as stream:
+            raw = stream.read(limit + 1)
+    except OSError:
+        return None
+    if len(raw) > limit or b"\0" in raw:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _source_file_facts(project_root: Path, path: str, name: str) -> dict[str, Any]:
+    """Structured facts a generator needs to describe one direct file.
+
+    Generators otherwise have to re-open every file and re-implement Python AST,
+    config-key and Markdown-heading extraction — the main reason hand-written
+    generators needed several correction rounds before their output passed.
+    """
+
+    absolute = project_root.joinpath(*PurePosixPath(path, name).parts) if path else (
+        project_root / name
+    )
+    suffix = PurePosixPath(name).suffix.casefold()
+    facts: dict[str, Any] = {"kind": "binary"}
+    text = _read_text_sample(absolute) if suffix not in {
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz",
+        ".xz", ".7z", ".elf", ".bin", ".o", ".a", ".so", ".dll", ".exe", ".whl",
+        ".mp4", ".pptx", ".docx", ".xlsx", ".class", ".jar", ".pyc",
+    } else None
+    if text is None:
+        return facts
+    facts["lines"] = text.count("\n") + (0 if text.endswith("\n") else 1)
+    if suffix == ".py":
+        facts["kind"] = "python"
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            return facts
+        symbols: list[str] = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                symbols.append(f"{node.name}()")
+            elif isinstance(node, ast.ClassDef):
+                symbols.append(node.name)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and not target.id.startswith("_"):
+                        symbols.append(target.id)
+        facts["symbols"] = symbols[:8]
+        return facts
+    if suffix in {".yaml", ".yml", ".toml", ".ini", ".cfg", ".json", ".csv"}:
+        facts["kind"] = "config"
+        if suffix == ".json":
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                facts["keys"] = [str(key) for key in list(parsed)[:8]]
+            elif isinstance(parsed, list):
+                facts["keys"] = [f"（数组，{len(parsed)} 项）"]
+        elif suffix == ".csv":
+            header = text.splitlines()[:1]
+            if header:
+                facts["keys"] = [
+                    column.strip() for column in header[0].split(",")[:8] if column.strip()
+                ]
+        else:
+            facts["keys"] = [
+                match.group(1)
+                for match in re.finditer(
+                    r"^([A-Za-z_][\w.\-]*)\s*[:=]", text, flags=re.MULTILINE
+                )
+            ][:8]
+        return facts
+    if suffix == ".md":
+        facts["kind"] = "markdown"
+        headings = [
+            match.group(2).strip()
+            for match in re.finditer(r"^(#{1,3})\s+(.+)$", text, flags=re.MULTILINE)
+        ]
+        facts["headings"] = headings[:8]
+        return facts
+    facts["kind"] = "text"
+    first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    if first_line:
+        facts["first_line"] = first_line[:120]
+    return facts
+
+
+def _enrich_scaffold_facts(
+    items: list[dict[str, Any]],
+    project_root: Path,
+    *,
+    max_workers: int | None = None,
+) -> list[dict[str, Any]]:
+    """Attach ``facts`` to every ``direct_files`` entry of a scaffold dump."""
+
+    jobs: list[tuple[dict[str, Any], str, str]] = []
+    for item in items:
+        path = str(item.get("path", ""))
+        for entry in item.get("direct_files") or []:
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                jobs.append((entry, path, entry["name"]))
+    if not jobs:
+        return items
+
+    def _fill(job: tuple[dict[str, Any], str, str]) -> None:
+        entry, rel_dir, name = job
+        try:
+            entry["facts"] = _source_file_facts(project_root, rel_dir, name)
+        except Exception:  # pragma: no cover - facts must never break a dump
+            entry["facts"] = {"kind": "unknown"}
+
+    workers = max_workers or min(32, (os.cpu_count() or 4) * 4)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        list(executor.map(_fill, jobs))
+    return items
+
+
 def _report_warnings(prepared: PreparedSync) -> list[Any]:
     """Prepared warnings plus any runtime durability degradation observed."""
 
@@ -3373,6 +3575,82 @@ def _report_warnings(prepared: PreparedSync) -> list[Any]:
             }
         )
     return warnings_value
+
+
+_ATTRIBUTION_FILE_LIMIT = 8
+
+
+def _snapshot_file_map(snapshot: Any) -> dict[str, tuple[int, str]]:
+    files: dict[str, tuple[int, str]] = {}
+    if isinstance(snapshot, Mapping):
+        for info in snapshot.get("files", []) or []:
+            if not isinstance(info, Mapping):
+                continue
+            name = info.get("name")
+            if not isinstance(name, str):
+                continue
+            try:
+                size = int(info.get("size", 0) or 0)
+            except (TypeError, ValueError):
+                size = 0
+            files[name] = (size, str(info.get("sha256", "")))
+    return files
+
+
+def _change_attribution(
+    scan: Mapping[str, Any],
+    previous_state: Mapping[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Explain *why* each changed directory changed, at file granularity (G8).
+
+    A bare ``modified`` list forces the operator to re-scan by hand to learn
+    whether one file appeared, vanished, or changed. This maps every changed
+    directory to the added/removed/content-modified file names.
+    """
+    current: dict[str, Mapping[str, Any]] = {}
+    for record in scan.get("directories", []) or []:
+        if isinstance(record, Mapping) and isinstance(record.get("path"), str):
+            current[record["path"]] = record
+    previous: dict[str, Mapping[str, Any]] = {}
+    if isinstance(previous_state, Mapping):
+        for record in previous_state.get("directories", []) or []:
+            if isinstance(record, Mapping) and isinstance(record.get("path"), str):
+                previous[record["path"]] = record
+
+    changes = scan.get("changes", {}) if isinstance(scan.get("changes"), Mapping) else {}
+    attribution: dict[str, dict[str, Any]] = {}
+    for group in ("new", "modified", "deleted"):
+        for path in changes.get(group, []) or []:
+            if not isinstance(path, str):
+                continue
+            current_files = _snapshot_file_map(
+                (current.get(path) or {}).get("snapshot")
+            ) if path in current else {}
+            previous_files = _snapshot_file_map(
+                (previous.get(path) or {}).get("snapshot")
+            ) if path in previous else {}
+            added = sorted(set(current_files) - set(previous_files))
+            removed = sorted(set(previous_files) - set(current_files))
+            modified = sorted(
+                name
+                for name in set(current_files) & set(previous_files)
+                if current_files[name] != previous_files[name]
+            )
+            entry: dict[str, Any] = {
+                "change": group,
+                "counts": {
+                    "added": len(added),
+                    "removed": len(removed),
+                    "modified": len(modified),
+                },
+                "added": added[:_ATTRIBUTION_FILE_LIMIT],
+                "removed": removed[:_ATTRIBUTION_FILE_LIMIT],
+                "modified": modified[:_ATTRIBUTION_FILE_LIMIT],
+            }
+            if group == "modified" and not (added or removed or modified):
+                entry["note"] = "文件集未变，变化来自子目录结构或边界状态"
+            attribution[path] = entry
+    return attribution
 
 
 def _report(prepared: PreparedSync, *, apply: bool) -> dict[str, Any]:
@@ -3418,6 +3696,9 @@ def _report(prepared: PreparedSync, *, apply: bool) -> dict[str, Any]:
             "snapshot_fingerprint": scan["snapshot_fingerprint"],
             "changes": copy.deepcopy(scan["changes"]),
             "change_counts": copy.deepcopy(scan["change_counts"]),
+            "change_attribution": _change_attribution(
+                scan, prepared.previous_scan_state
+            ),
             "worklist": {
                 "directories": copy.deepcopy(scan["directories"]),
                 "deleted_directories": copy.deepcopy(scan["deleted_directories"]),
@@ -3476,6 +3757,13 @@ def _report(prepared: PreparedSync, *, apply: bool) -> dict[str, Any]:
             "本轮为首轮同步（baseline.schema_version != 2），无 strict 阻断；"
             "建议使用 --full 或 validate_doc.py --audit-inventory . --json 自行确保全部文档质量。"
         )
+    if scan.get("mode") == "full":
+        changes_note = (
+            "当前为 --full 全量模式，忽略基线并将全部扫描目录归入 changes.new，"
+            "不代表所有目录均为新建。"
+        )
+        report["scan"]["changes_note"] = changes_note
+        report["changes_note"] = changes_note
     return report
 
 
@@ -3615,6 +3903,233 @@ def _coordinator_stage(paths: ProjectPaths) -> Any:
         _remove_stage_root(stage_root, identity)
 
 
+BACKUP_DIR_PREFIX = "backup-"
+BACKUP_META_FILENAME = "_backup_meta.json"
+
+
+def _normalize_filter_key(raw: str) -> str:
+    cleaned = raw.strip().replace("\\", "/").strip("/")
+    if cleaned.startswith("project_docs/"):
+        cleaned = cleaned[len("project_docs/"):]
+    if cleaned.endswith(".md"):
+        cleaned = cleaned[:-3]
+    if cleaned in {"", ".", "index"}:
+        return ""
+    return cleaned.casefold()
+
+
+def _parse_paths_filter(values: Sequence[str] | None) -> list[str] | None:
+    if not values:
+        return None
+    out: list[str] = []
+    for raw in values:
+        for part in raw.split(","):
+            cleaned = part.strip()
+            if cleaned:
+                out.append(cleaned)
+    return out or None
+
+
+def _create_apply_backup(
+    prepared: PreparedSync,
+    report: Mapping[str, Any],
+) -> str | None:
+    """Snapshot pre-apply docs/manifest/scan_state/CLAUDE.md into .quarantine/backup-<gen>/ (A3)."""
+
+    publish = report.get("publish") if isinstance(report.get("publish"), Mapping) else {}
+    published_items = publish.get("published") if isinstance(publish.get("published"), list) else []
+    if not published_items:
+        return None
+
+    quarantine_root = prepared.paths.docs_root / contract.QUARANTINE_DIRNAME
+    quarantine_root.mkdir(parents=True, exist_ok=True)
+    gen_id = str(prepared.manifest.get("generation_id") or "unknown")[:16]
+    backup_name = f"{BACKUP_DIR_PREFIX}{gen_id}"
+    backup_dir = quarantine_root / backup_name
+    if backup_dir.exists():
+        stamp = prepared.run_timestamp.replace(":", "").replace("-", "")
+        backup_name = f"{BACKUP_DIR_PREFIX}{gen_id}-{stamp}"
+        backup_dir = quarantine_root / backup_name
+    backup_dir.mkdir(parents=True, exist_ok=False)
+
+    docs_backup_dir = backup_dir / "docs"
+    docs_backup_dir.mkdir(parents=True, exist_ok=True)
+    saved_docs: list[str] = []
+    for rel_doc, content in sorted(prepared.original_documents.items()):
+        dest = docs_backup_dir.joinpath(*PurePosixPath(rel_doc).parts)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        contract.atomic_write_utf8(dest, content)
+        saved_docs.append(rel_doc)
+
+    contract.atomic_write_utf8(backup_dir / "CLAUDE.md", prepared.original_claude)
+    had_manifest = prepared.original_manifest_bytes is not None
+    if prepared.original_manifest_bytes is not None:
+        (backup_dir / contract.MANIFEST_FILENAME).write_bytes(
+            prepared.original_manifest_bytes
+        )
+    had_scan_state = prepared.original_scan_state_bytes is not None
+    if prepared.original_scan_state_bytes is not None:
+        (backup_dir / prepared.paths.scan_state_path.name).write_bytes(
+            prepared.original_scan_state_bytes
+        )
+
+    meta = {
+        "schema_version": 1,
+        "backup_id": backup_name,
+        "generation_id": prepared.manifest.get("generation_id"),
+        "previous_generation_id": prepared.current_manifest_generation,
+        "created_at": prepared.run_timestamp,
+        "document_count": len(saved_docs),
+        "documents": saved_docs,
+        "had_manifest": had_manifest,
+        "had_scan_state": had_scan_state,
+    }
+    contract.atomic_write_json(backup_dir / BACKUP_META_FILENAME, meta)
+
+    # Prune oldest backups beyond max_history_entries
+    try:
+        cfg = proj_doc_config.load_project_config(prepared.paths.root)
+        max_keep = max(1, int(cfg.publish.max_history_entries))
+    except Exception:
+        max_keep = proj_doc_config.DEFAULT_PUBLISH_MAX_HISTORY
+    existing_backups = _list_apply_backups(prepared.paths)
+    for stale in existing_backups[max_keep:]:
+        stale_dir = Path(stale["path"])
+        if stale_dir.is_dir() and stale_dir != backup_dir:
+            shutil.rmtree(stale_dir, ignore_errors=True)
+
+    return f"project_docs/{contract.QUARANTINE_DIRNAME}/{backup_name}"
+
+
+def _list_apply_backups(paths: ProjectPaths) -> list[dict[str, Any]]:
+    quarantine_root = paths.docs_root / contract.QUARANTINE_DIRNAME
+    if not quarantine_root.is_dir():
+        return []
+    found: list[dict[str, Any]] = []
+    for entry in quarantine_root.iterdir():
+        if not entry.is_dir() or not entry.name.startswith(BACKUP_DIR_PREFIX):
+            continue
+        meta_path = entry / BACKUP_META_FILENAME
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = contract.parse_json_strict(
+                meta_path.read_text(encoding="utf-8"),
+                source=str(meta_path),
+            )
+        except Exception:
+            continue
+        if isinstance(meta, Mapping):
+            found.append(
+                {
+                    "backup_id": str(meta.get("backup_id") or entry.name),
+                    "generation_id": str(meta.get("generation_id") or ""),
+                    "created_at": str(meta.get("created_at") or ""),
+                    "path": entry.as_posix(),
+                    "meta": dict(meta),
+                }
+            )
+    found.sort(key=lambda item: (item["created_at"], item["backup_id"]), reverse=True)
+    return found
+
+
+def restore_project(
+    root: str | os.PathLike[str] = ".",
+    *,
+    generation_id: str = "latest",
+    dry_run: bool = False,
+    lock_timeout: float = 10.0,
+) -> tuple[dict[str, Any], int]:
+    """Restore project_docs and CLAUDE.md from an --apply backup snapshot (A3)."""
+
+    paths = _project_paths(root)
+    backups = _list_apply_backups(paths)
+    if not backups:
+        raise SyncInputError(
+            "no apply backup snapshots found under project_docs/.quarantine/"
+        )
+
+    selected: dict[str, Any] | None = None
+    if generation_id in {"", "latest"}:
+        selected = backups[0]
+    else:
+        for item in backups:
+            if (
+                item["backup_id"] == generation_id
+                or item["backup_id"] == f"{BACKUP_DIR_PREFIX}{generation_id}"
+                or item["generation_id"] == generation_id
+                or item["generation_id"].startswith(generation_id)
+            ):
+                selected = item
+                break
+    if selected is None:
+        raise SyncInputError(
+            f"backup snapshot not found for generation_id={generation_id!r}"
+        )
+
+    backup_dir = Path(selected["path"])
+    meta = selected["meta"]
+    docs_backup_dir = backup_dir / "docs"
+    expected_docs = list(meta.get("documents") or [])
+    current_docs = set(contract.discover_active_markdown_paths(paths.docs_root))
+    to_remove = sorted(current_docs - set(expected_docs))
+
+    if not dry_run:
+        with contract.project_sync_lock(paths.root, timeout=lock_timeout):
+            for rel_doc in expected_docs:
+                src = docs_backup_dir.joinpath(*PurePosixPath(rel_doc).parts)
+                if not src.is_file():
+                    raise SyncInputError(f"backup document missing: {src}")
+                dest = paths.docs_root.joinpath(*PurePosixPath(rel_doc).parts)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                contract.atomic_write_utf8(dest, src.read_text(encoding="utf-8"))
+            for rel_doc in to_remove:
+                target = paths.docs_root.joinpath(*PurePosixPath(rel_doc).parts)
+                if target.is_file():
+                    target.unlink()
+            claude_backup = backup_dir / "CLAUDE.md"
+            if claude_backup.is_file():
+                contract.atomic_write_utf8(
+                    paths.claude_path, claude_backup.read_text(encoding="utf-8")
+                )
+            manifest_backup = backup_dir / contract.MANIFEST_FILENAME
+            if meta.get("had_manifest") and manifest_backup.is_file():
+                contract.atomic_write_utf8(
+                    paths.manifest_path, manifest_backup.read_text(encoding="utf-8")
+                )
+            elif not meta.get("had_manifest") and paths.manifest_path.is_file():
+                paths.manifest_path.unlink()
+            scan_backup = backup_dir / paths.scan_state_path.name
+            if meta.get("had_scan_state") and scan_backup.is_file():
+                contract.atomic_write_utf8(
+                    paths.scan_state_path, scan_backup.read_text(encoding="utf-8")
+                )
+            elif not meta.get("had_scan_state") and paths.scan_state_path.is_file():
+                paths.scan_state_path.unlink()
+
+    return (
+        {
+            "schema_version": RESULT_SCHEMA_VERSION,
+            "ok": True,
+            "mode": "restore",
+            "dry_run": dry_run,
+            "root": paths.root.as_posix(),
+            "backup_id": selected["backup_id"],
+            "generation_id": selected["generation_id"],
+            "backup_path": backup_dir.as_posix(),
+            "restored_document_count": len(expected_docs),
+            "removed_document_count": len(to_remove),
+            "removed_documents": to_remove,
+            "restored_claude": (backup_dir / "CLAUDE.md").is_file(),
+            "restored_manifest": bool(meta.get("had_manifest")),
+            "restored_scan_state": bool(meta.get("had_scan_state")),
+            "warnings": [],
+            "errors": [],
+        },
+        EXIT_OK,
+    )
+
+
 def synchronize_project(
     root: str | os.PathLike[str] = ".",
     *,
@@ -3624,6 +4139,7 @@ def synchronize_project(
     run_timestamp: str | None = None,
     include_diff: bool = False,
     scaffold_dump: str | os.PathLike[str] | None = None,
+    paths_filter: Sequence[str] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run all gates and optionally publish the prepared transaction."""
 
@@ -3666,6 +4182,16 @@ def synchronize_project(
             if not dump_path.is_absolute():
                 dump_path = (paths.root / dump_path).resolve(strict=False)
             dump_path.parent.mkdir(parents=True, exist_ok=True)
+            scaffold_items = report["scan"]["worklist"]["scaffold"]
+            normalized_filters = _parse_paths_filter(paths_filter)
+            if normalized_filters:
+                allowed = {_normalize_filter_key(p) for p in normalized_filters}
+                scaffold_items = [
+                    item
+                    for item in scaffold_items
+                    if _normalize_filter_key(str(item.get("path", ""))) in allowed
+                    or _normalize_filter_key(str(item.get("doc_path", ""))) in allowed
+                ]
             contract.atomic_write_json(
                 dump_path,
                 {
@@ -3673,7 +4199,11 @@ def synchronize_project(
                     "root": paths.root.as_posix(),
                     "run_timestamp": prepared.run_timestamp,
                     "first_run": report["first_run"],
-                    "scaffold": report["scan"]["worklist"]["scaffold"],
+                    "filtered_paths": normalized_filters,
+                    "facts_enabled": True,
+                    "scaffold": _enrich_scaffold_facts(
+                        scaffold_items, paths.root
+                    ),
                 },
             )
             report["scaffold_dump"] = dump_path.as_posix()
@@ -3689,6 +4219,9 @@ def synchronize_project(
         if not _publish(prepared, report, lock_timeout):
             report["ok"] = False
             return report, EXIT_GATE_FAILED
+        backup_rel = _create_apply_backup(prepared, report)
+        if backup_rel is not None:
+            report["publish"]["backup_path"] = backup_rel
         report["ok"] = True
         return report, EXIT_OK
 
@@ -3881,21 +4414,65 @@ def build_dry_run_summary(report: Mapping[str, Any]) -> dict[str, Any]:
     validation = (
         report.get("validation") if isinstance(report.get("validation"), Mapping) else {}
     )
+    boundary_dirs = [item for item in scaffold if isinstance(item, Mapping) and item.get("is_boundary")]
+    boundary_subdirs = sum(
+        len(item.get("direct_subdirectories") or [])
+        for item in boundary_dirs
+    )
+    unknown_scopes = scan.get("unknown_scopes") or []
+    changes = scan.get("changes") if isinstance(scan.get("changes"), Mapping) else {}
+    attribution = (
+        scan.get("change_attribution")
+        if isinstance(scan.get("change_attribution"), Mapping)
+        else {}
+    )
+    attribution_lines: list[str] = []
+    for path in sorted(attribution)[:10]:
+        info = attribution[path]
+        if not isinstance(info, Mapping):
+            continue
+        counts = info.get("counts") or {}
+        parts = []
+        for label, key in (("新增", "added"), ("删除", "removed"), ("改动", "modified")):
+            names = info.get(key) or []
+            if names:
+                shown = ", ".join(str(name) for name in names[:3])
+                parts.append(f"{label} {shown}")
+        if info.get("note"):
+            parts.append(str(info["note"]))
+        attribution_lines.append(
+            f"{path}: " + "；".join(parts) if parts else f"{path}: (无文件级差异)"
+        )
     return {
         "total_worklist_directories": len(scaffold),
         "full_total": scan.get("full_total", len(scaffold)),
+        "changes": {
+            "counts": {
+                key: len(value)
+                for key, value in changes.items()
+                if isinstance(value, list)
+            },
+            "attribution": attribution_lines,
+        },
         "top_level_distribution": top_level_sorted,
         "top_12_directories": top_12,
         "profile_distribution": profiles,
         "direct_files_distribution": file_buckets,
         "largest_directory": largest_dir,
         "first_run": bool(report.get("first_run", False)),
+        "skipped": {
+            "boundary_directories": scan.get("boundary_count", len(boundary_dirs)),
+            "boundary_subdirectories": boundary_subdirs,
+            "skipped_directory_count": scan.get("skipped_directory_count", 0),
+            "unknown_scopes": list(unknown_scopes),
+        },
         "validation_summary": {
             "checked": validation.get("checked", 0),
             "by_check": validation.get("by_check", {}),
             "audit_failure_count": validation.get("audit_failure_count", 0),
             "blocking_failure_count": validation.get("blocking_failure_count", 0),
             "known_issue_count": validation.get("known_issue_count", 0),
+            "advisory_count": validation.get("advisory_count", 0),
         },
     }
 
@@ -4180,6 +4757,217 @@ def upgrade_plan_project(root: str | os.PathLike[str] = ".") -> tuple[dict[str, 
     )
 
 
+def suggest_excludes_project(
+    root: str | os.PathLike[str] = ".",
+) -> tuple[dict[str, Any], int]:
+    """Run heuristic exclude analysis on an existing project without modifying files (B3)."""
+
+    supplied = Path(root)
+    lexical_root = Path(os.path.abspath(supplied))
+    try:
+        resolved_root = lexical_root.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise SyncInputError(f"project root cannot be resolved: {supplied}: {exc}") from exc
+    if _is_reparse(lexical_root) or not resolved_root.is_dir():
+        raise SyncInputError(f"project root must be a real directory: {supplied}")
+
+    config_path = resolved_root / proj_doc_config.CONFIG_FILENAME
+    config_exists = config_path.is_file()
+    cfg = proj_doc_config.load_project_config(resolved_root)
+    existing_paths = {p.strip("/") for p in cfg.scan.exclude_paths}
+    existing_names = set(cfg.scan.exclude_names)
+
+    all_suggestions = _heuristic_exclude_suggestions(resolved_root)
+    new_suggestions: list[dict[str, str]] = []
+    already_excluded: list[dict[str, str]] = []
+    for item in all_suggestions:
+        rel = item["path"].strip("/")
+        parts = PurePosixPath(rel).parts
+        covered = (
+            any(rel == ep or rel.startswith(f"{ep}/") for ep in existing_paths)
+            or any(part in existing_names for part in parts)
+        )
+        if covered:
+            already_excluded.append(item)
+        else:
+            new_suggestions.append(item)
+
+    return (
+        {
+            "schema_version": RESULT_SCHEMA_VERSION,
+            "ok": True,
+            "mode": "suggest-excludes",
+            "root": resolved_root.as_posix(),
+            "config_exists": config_exists,
+            "config_path": config_path.as_posix(),
+            "suggested_excludes": new_suggestions,
+            "already_excluded": already_excluded,
+            "already_excluded_count": len(already_excluded),
+            "warnings": [
+                {"code": "config-warning", "severity": "warning", "message": w}
+                for w in cfg.warnings
+            ],
+            "errors": [],
+        },
+        EXIT_OK,
+    )
+
+
+def prune_locks_project(
+    root: str | os.PathLike[str],
+    *,
+    dry_run: bool = False,
+    max_age_hours: float | None = None,
+    stale_lock_hours: float | None = None,
+    history_keep: int | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Declutter the shared lock domain (see contract.prune_lock_domain)."""
+
+    supplied = Path(root)
+    lexical_root = Path(os.path.abspath(supplied))
+    try:
+        resolved_root = lexical_root.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise SyncInputError(f"project root cannot be resolved: {supplied}: {exc}") from exc
+    if _is_reparse(lexical_root) or not resolved_root.is_dir():
+        raise SyncInputError(f"project root must be a real directory: {supplied}")
+
+    summary = contract.prune_lock_domain(
+        resolved_root,
+        max_age_hours=max_age_hours,
+        stale_lock_hours=stale_lock_hours,
+        history_keep=history_keep,
+        dry_run=dry_run,
+    )
+    return (
+        {
+            "schema_version": RESULT_SCHEMA_VERSION,
+            "ok": True,
+            "mode": "prune-locks",
+            "root": resolved_root.as_posix(),
+            "run_timestamp": _utc_now(),
+            "dry_run": dry_run,
+            "lock_domain": summary,
+            "warnings": [],
+            "errors": [],
+        },
+        EXIT_OK,
+    )
+
+
+def regenerate_documents(
+    root: str | os.PathLike[str],
+    target_paths: Sequence[str],
+    *,
+    dry_run: bool = False,
+    lock_timeout: float = 10.0,
+) -> tuple[dict[str, Any], int]:
+    """Regenerate one or more specific project_docs/*.md files from live scaffold (C2)."""
+
+    import gen_docs_from_scaffold as doc_gen
+
+    normalized = _parse_paths_filter(target_paths)
+    if not normalized:
+        raise SyncInputError("--regenerate requires at least one directory or document path")
+
+    paths = _project_paths(root)
+    report, _ = synchronize_project(
+        paths.root,
+        apply=False,
+        force_full=True,
+        lock_timeout=lock_timeout,
+    )
+    scaffold = report.get("scan", {}).get("worklist", {}).get("scaffold", [])
+    allowed = {_normalize_filter_key(p) for p in normalized}
+    matched = [
+        item
+        for item in scaffold
+        if isinstance(item, Mapping)
+        and (
+            _normalize_filter_key(str(item.get("path", ""))) in allowed
+            or _normalize_filter_key(str(item.get("doc_path", ""))) in allowed
+        )
+    ]
+    if not matched:
+        raise SyncInputError(
+            f"no scanned directories matched --regenerate targets: {normalized}"
+        )
+
+    valid_doc_paths = {
+        str(item["doc_path"])
+        for item in scaffold
+        if isinstance(item, Mapping) and isinstance(item.get("doc_path"), str)
+    }
+    for existing in contract.discover_active_markdown_paths(paths.docs_root):
+        valid_doc_paths.add(f"project_docs/{existing}")
+
+    ts = _utc_now()
+    regenerated: list[dict[str, Any]] = []
+    project_config = proj_doc_config.load_project_config(paths.root)
+
+    for item in matched:
+        doc_path_str = str(item["doc_path"])
+        rel_doc = doc_path_str[len("project_docs/"):]
+        target = paths.docs_root.joinpath(*PurePosixPath(rel_doc).parts)
+        content = doc_gen.generate_document_from_scaffold(
+            item,
+            paths.root,
+            timestamp=ts,
+            valid_doc_paths=valid_doc_paths,
+        )
+        if not dry_run:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            contract.atomic_write_utf8(target, content)
+            rel_src = str(item.get("path", "") or "")
+            src_dir = (
+                paths.root.joinpath(*PurePosixPath(rel_src).parts)
+                if rel_src
+                else paths.root
+            )
+            val = validate_doc.validate_doc(
+                target,
+                src_dir,
+                project_docs_dir=paths.docs_root,
+                project_root=paths.root,
+                project_config=project_config,
+            )
+            regenerated.append(
+                {
+                    "path": doc_path_str,
+                    "source_path": rel_src,
+                    "wrote": True,
+                    "qualified": val["qualified"],
+                    "failed": val["failed"],
+                    "critical_failed": val["critical_failed"],
+                }
+            )
+        else:
+            regenerated.append(
+                {
+                    "path": doc_path_str,
+                    "source_path": str(item.get("path", "") or ""),
+                    "wrote": False,
+                    "bytes": len(content.encode("utf-8")),
+                }
+            )
+
+    return (
+        {
+            "schema_version": RESULT_SCHEMA_VERSION,
+            "ok": True,
+            "mode": "regenerate",
+            "dry_run": dry_run,
+            "root": paths.root.as_posix(),
+            "requested_paths": normalized,
+            "regenerated_count": len(regenerated),
+            "regenerated": regenerated,
+            "warnings": [],
+            "errors": [],
+        },
+        EXIT_OK,
+    )
+
+
 def migrate_manifest_project(
     root: str | os.PathLike[str] = ".",
     *,
@@ -4219,11 +5007,6 @@ def _parser() -> argparse.ArgumentParser:
         "--apply", action="store_true", help="publish after all gates pass"
     )
     mode.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="explicit report-only mode (also the default)",
-    )
-    mode.add_argument(
         "--recover",
         action="store_true",
         help="recover one pending coordinator publish transaction",
@@ -4234,6 +5017,11 @@ def _parser() -> argparse.ArgumentParser:
         help="initialize project_docs/ and .projdoc.toml with heuristic exclusions",
     )
     mode.add_argument(
+        "--suggest-excludes",
+        action="store_true",
+        help="report heuristic exclusion suggestions for an existing project without editing files",
+    )
+    mode.add_argument(
         "--upgrade-plan",
         action="store_true",
         help="report documents whose contract version lags behind the current version",
@@ -4242,6 +5030,30 @@ def _parser() -> argparse.ArgumentParser:
         "--migrate-manifest",
         action="store_true",
         help="migrate _manifest.json metadata in-place without rescanning",
+    )
+    mode.add_argument(
+        "--restore",
+        nargs="?",
+        const="latest",
+        default=None,
+        metavar="GENERATION_ID",
+        help="restore project_docs and CLAUDE.md from an --apply backup snapshot (default: latest)",
+    )
+    mode.add_argument(
+        "--regenerate",
+        nargs="+",
+        metavar="PATH",
+        help="regenerate one or more specific project_docs/*.md files from live scaffold",
+    )
+    mode.add_argument(
+        "--prune-locks",
+        action="store_true",
+        help="declutter the shared proj-doc-builder-locks temp domain (history cap + stale locks)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="report-only / preview mode (default for sync; also supported with --migrate-manifest, --restore, --regenerate)",
     )
     parser.add_argument(
         "--full", action="store_true", help="select all directories for audit"
@@ -4263,7 +5075,31 @@ def _parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="write the worklist scaffold as a standalone JSON file",
     )
+    parser.add_argument(
+        "--paths",
+        nargs="+",
+        metavar="PATH",
+        help="optional directory or doc paths to filter --scaffold-dump output (space- or comma-separated)",
+    )
     parser.add_argument("--lock-timeout", type=float, default=10.0)
+    parser.add_argument(
+        "--lock-max-age-hours",
+        type=float,
+        default=None,
+        help="--prune-locks: drop orphan journals/artifact dirs older than N hours (default 168)",
+    )
+    parser.add_argument(
+        "--lock-stale-lock-hours",
+        type=float,
+        default=None,
+        help="--prune-locks: drop unheld *.lock files older than N hours (default 1)",
+    )
+    parser.add_argument(
+        "--lock-history-keep",
+        type=int,
+        default=None,
+        help="--prune-locks: keep the newest N publish-history files per project (default 20)",
+    )
     parser.add_argument(
         "--json", action="store_true", help="emit exactly one JSON document"
     )
@@ -4290,6 +5126,7 @@ def _compact_json_report(result: Mapping[str, Any]) -> dict[str, Any]:
             "audit_failure_count": validation.get("audit_failure_count", 0),
             "blocking_failure_count": validation.get("blocking_failure_count", 0),
             "known_issue_count": validation.get("known_issue_count", 0),
+            "advisory_count": validation.get("advisory_count", 0),
         },
         "planned_writes": result.get("planned_writes", []),
         "warnings": result.get("warnings", []),
@@ -4298,6 +5135,8 @@ def _compact_json_report(result: Mapping[str, Any]) -> dict[str, Any]:
     }
     if "first_run_notice" in result:
         compact["first_run_notice"] = result["first_run_notice"]
+    if "changes_note" in result:
+        compact["changes_note"] = result["changes_note"]
     if "diff" in result:
         compact["diff"] = result["diff"]
     if "scaffold_dump" in result:
@@ -4324,6 +5163,8 @@ def _emit(
     print(f"proj-doc-builder {mode_label}: {status}")
     if result.get("first_run_notice"):
         print(f"提示: {result['first_run_notice']}")
+    if result.get("changes_note"):
+        print(f"说明: {result['changes_note']}")
     if mode_label == "init":
         print(
             f"project_docs: {'已创建' if result.get('project_docs_created') else '已存在'} "
@@ -4338,6 +5179,26 @@ def _emit(
             print(f"启发式建议排除 ({len(suggestions)} 项):")
             for item in suggestions[:15]:
                 print(f"  - {item['path']} ({item['reason']})")
+    elif mode_label == "suggest-excludes":
+        suggestions = result.get("suggested_excludes", [])
+        already_count = result.get("already_excluded_count", 0)
+        print(
+            f"启发式建议排除: 新增建议 {len(suggestions)} 项（已在配置中排除 {already_count} 项）"
+        )
+        for item in suggestions[:25]:
+            print(f"  - {item['path']} ({item['reason']})")
+    elif mode_label == "restore":
+        verb = "拟恢复" if result.get("dry_run") else "已恢复"
+        print(
+            f"快照 {verb}: {result.get('backup_id')} "
+            f"(文档={result.get('restored_document_count')}, "
+            f"清理新增={result.get('removed_document_count')})"
+        )
+    elif mode_label == "regenerate":
+        verb = "拟重生成" if result.get("dry_run") else "已重生成"
+        print(f"单文档修复: {verb} {result.get('regenerated_count', 0)} 份文档")
+        for item in result.get("regenerated", []):
+            print(f"  - {item['path']} (qualified={item.get('qualified', 'dry-run')})")
     elif mode_label == "upgrade-plan":
         print(
             f"目标契约版本: {result.get('target_contract_version')}，"
@@ -4347,11 +5208,25 @@ def _emit(
         by_ver = result.get("by_version") or {}
         if by_ver:
             print("版本分布: " + ", ".join(f"{k}: {v}" for k, v in by_ver.items()))
+    elif mode_label == "prune-locks":
+        dom = result.get("lock_domain") or {}
+        verb = "拟清理" if result.get("dry_run") else "已清理"
+        removed = dom.get("removed") or {}
+        detail = ", ".join(f"{k}={v}" for k, v in sorted(removed.items())) or "无"
+        print(
+            f"锁目录{verb}: {dom.get('scanned', 0)} 项扫描，删除 {detail}，"
+            f"保留 {dom.get('kept', 0)} 项（history 上限 {dom.get('history_keep')}，"
+            f"孤立锁阈值 {dom.get('max_age_hours')} h）"
+        )
+        print(f"锁目录: {dom.get('lock_domain')}")
+        for skipped in dom.get("skipped", [])[:10]:
+            print(f"  跳过: {skipped}")
     elif mode_label == "migrate-manifest":
         mig = result.get("migration") or {}
         print(
             f"Manifest 迁移: schema v{mig.get('previous_schema_version')} -> "
-            f"v{mig.get('schema_version')}, updated={mig.get('updated_entries')}"
+            f"v{mig.get('schema_version')}, updated={mig.get('updated_entries')}, "
+            f"dry_run={mig.get('dry_run')}"
         )
     else:
         manifest = result.get("manifest")
@@ -4387,11 +5262,19 @@ def _emit(
                 print(
                     f"最大目录: {largest['path']} ({largest['direct_files']} 个直接文件)"
                 )
+            skipped_info = summary.get("skipped") or {}
+            print(
+                f"跳过/边界: boundary={skipped_info.get('boundary_directories', 0)} dirs "
+                f"({skipped_info.get('boundary_subdirectories', 0)} subdirs), "
+                f"skipped_dirs={skipped_info.get('skipped_directory_count', 0)}, "
+                f"unknown_scopes={len(skipped_info.get('unknown_scopes') or [])}"
+            )
             vs = summary["validation_summary"]
             nonzero_checks = {k: v for k, v in (vs.get("by_check") or {}).items() if v}
             print(
                 f"校验汇总: checked={vs['checked']}, audit_failures={vs['audit_failure_count']}, "
-                f"blocking={vs['blocking_failure_count']}, known_issues={vs['known_issue_count']}"
+                f"blocking={vs['blocking_failure_count']}, known_issues={vs['known_issue_count']}, "
+                f"advisories={vs.get('advisory_count', 0)}"
                 + (f", by_check={nonzero_checks}" if nonzero_checks else "")
             )
         diff_info = result.get("diff")
@@ -4404,6 +5287,15 @@ def _emit(
             for fd in diff_info.get("file_diffs", []):
                 print(
                     f"  {fd['path']}: +{fd['added_lines']}/-{fd['removed_lines']}"
+                )
+        housekeeping = result.get("housekeeping")
+        if isinstance(housekeeping, Mapping):
+            dom = housekeeping.get("lock_domain") or {}
+            removed = dom.get("removed") or {}
+            if removed:
+                print(
+                    "锁目录清理: "
+                    + ", ".join(f"{k}={v}" for k, v in sorted(removed.items()))
                 )
     for warning in result.get("warnings", []):
         if isinstance(warning, Mapping):
@@ -4424,10 +5316,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode = (
         "init"
         if args.init
+        else "suggest-excludes"
+        if args.suggest_excludes
         else "upgrade-plan"
         if args.upgrade_plan
         else "migrate-manifest"
         if args.migrate_manifest
+        else "restore"
+        if args.restore is not None
+        else "regenerate"
+        if args.regenerate is not None
+        else "prune-locks"
+        if args.prune_locks
         else "recover"
         if args.recover
         else "apply"
@@ -4437,8 +5337,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.lock_timeout < 0:
             raise SyncInputError("--lock-timeout must be non-negative")
+        if args.dry_run and (
+            args.apply
+            or args.recover
+            or args.init
+            or args.suggest_excludes
+            or args.upgrade_plan
+        ):
+            raise SyncInputError(
+                "--dry-run cannot be combined with --apply, --recover, --init, --suggest-excludes, or --upgrade-plan"
+            )
         if args.init:
             result, exit_code = init_project(args.root)
+        elif args.suggest_excludes:
+            result, exit_code = suggest_excludes_project(args.root)
         elif args.upgrade_plan:
             result, exit_code = upgrade_plan_project(args.root)
         elif args.migrate_manifest:
@@ -4446,6 +5358,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.root,
                 dry_run=args.dry_run,
                 lock_timeout=args.lock_timeout,
+            )
+        elif args.restore is not None:
+            result, exit_code = restore_project(
+                args.root,
+                generation_id=args.restore,
+                dry_run=args.dry_run,
+                lock_timeout=args.lock_timeout,
+            )
+        elif args.regenerate is not None:
+            result, exit_code = regenerate_documents(
+                args.root,
+                args.regenerate,
+                dry_run=args.dry_run,
+                lock_timeout=args.lock_timeout,
+            )
+        elif args.prune_locks:
+            result, exit_code = prune_locks_project(
+                args.root,
+                dry_run=args.dry_run,
+                max_age_hours=args.lock_max_age_hours,
+                stale_lock_hours=args.lock_stale_lock_hours,
+                history_keep=args.lock_history_keep,
             )
         elif args.recover:
             if args.full:
@@ -4462,7 +5396,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 lock_timeout=args.lock_timeout,
                 include_diff=args.diff,
                 scaffold_dump=args.scaffold_dump,
+                paths_filter=args.paths,
             )
+            if args.apply and exit_code == EXIT_OK:
+                # Housekeeping only: a successful publish must never fail because the
+                # shared lock domain could not be decluttered.
+                try:
+                    keep = None
+                    try:
+                        cfg = proj_doc_config.load_project_config(Path(args.root))
+                        keep = max(1, int(cfg.publish.max_history_entries))
+                    except Exception:
+                        keep = None
+                    result["housekeeping"] = {
+                        "lock_domain": contract.prune_lock_domain(
+                            Path(args.root).resolve(),
+                            history_keep=keep,
+                        )
+                    }
+                except Exception as exc:  # pragma: no cover - defensive
+                    result.setdefault("warnings", []).append(
+                        {
+                            "code": "lock-domain-cleanup-failed",
+                            "severity": "warning",
+                            "message": f"lock domain cleanup skipped: {exc}",
+                        }
+                    )
     except SyncPublishError as exc:
         result = exc.result
         result["ok"] = False

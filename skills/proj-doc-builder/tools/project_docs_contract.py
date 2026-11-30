@@ -11,12 +11,14 @@ from __future__ import annotations
 import concurrent.futures
 import copy
 import errno
+import functools
 import hashlib
 import json
 import math
 import os
 import posixpath
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -33,7 +35,7 @@ from urllib.parse import unquote
 MANIFEST_SCHEMA_VERSION = 2
 DOC_CONTRACT_VERSION = "4.1"
 DEFAULT_PRODUCER_NAME = "proj-doc-builder"
-DEFAULT_PRODUCER_VERSION = "4.0"
+DEFAULT_PRODUCER_VERSION = "4.4"
 MANIFEST_FILENAME = "_manifest.json"
 QUARANTINE_DIRNAME = ".quarantine"
 COORDINATOR_JOURNAL_SUFFIX = ".publish-transaction.json"
@@ -271,6 +273,68 @@ def _same_file_identity(first: os.stat_result, second: os.stat_result) -> bool:
     )
 
 
+def _lock_fd(fd: int) -> None:
+    """Non-blocking cross-process exclusive lock on a pre-opened file descriptor."""
+
+    os.lseek(fd, 0, os.SEEK_SET)
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    elif os.name == "posix":
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:  # pragma: no cover - supported deployment platforms are nt/posix
+        raise LockError(f"unsupported lock platform: {os.name}")
+
+
+def _unlock_fd(fd: int) -> None:
+    """Release the cross-process exclusive lock acquired by :func:`_lock_fd`."""
+
+    os.lseek(fd, 0, os.SEEK_SET)
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    elif os.name == "posix":
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def lock_file_is_free(path: Path) -> bool:
+    """Return whether ``path`` is an unheld advisory lock that a process may delete.
+
+    Used by lock-domain retention to distinguish an orphaned lock file (a leftover
+    from a crashed or finished run) from one currently held by a live process. A free
+    file is safe to delete: the next writer re-creates it with ``O_CREAT | O_EXCL``.
+    """
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, os.O_RDWR | nofollow)
+    except OSError:
+        return False
+    try:
+        _lock_fd(fd)
+    except (OSError, LockError):
+        return False
+    else:
+        try:
+            _unlock_fd(fd)
+        except OSError:
+            pass
+    finally:
+        # The handle must be closed before the caller can unlink the file on Windows,
+        # and closing also releases the advisory lock taken above.
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return True
+
+
 class ExclusiveFileLock:
     """Small cross-process exclusive lock using verified regular files."""
 
@@ -291,28 +355,10 @@ class ExclusiveFileLock:
         self._fd: int | None = None
 
     def _try_lock(self, fd: int) -> None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        elif os.name == "posix":
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        else:  # pragma: no cover - supported deployment platforms are nt/posix
-            raise LockError(f"unsupported lock platform: {os.name}")
+        _lock_fd(fd)
 
     def _unlock(self, fd: int) -> None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        elif os.name == "posix":
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        _unlock_fd(fd)
 
     def acquire(self) -> "ExclusiveFileLock":
         """Acquire the lock, waiting until timeout when another process owns it."""
@@ -586,6 +632,159 @@ def coordinator_pending_publish_status(
     return {"required": True, "entries": blocking}
 
 
+# --------------------------------------------------------------------------- lock-domain retention
+
+LOCK_DOMAIN_DIRNAME = "proj-doc-builder-locks"
+LOCK_DOMAIN_STALE_LOCK_HOURS = 1.0  # unheld .lock files older than this are leftovers
+LOCK_DOMAIN_MAX_AGE_HOURS = 168.0  # journals / artifact dirs survive a week (--recover window)
+LOCK_DOMAIN_HISTORY_KEEP = 20
+
+
+def lock_domain_root() -> Path:
+    """Return the shared lock directory used by every proj-doc-builder writer."""
+
+    return Path(tempfile.gettempdir()) / LOCK_DOMAIN_DIRNAME
+
+
+def prune_lock_domain(
+    project_root: PathLike,
+    *,
+    stale_lock_hours: float | None = None,
+    max_age_hours: float | None = None,
+    history_keep: int | None = None,
+    lock_parent: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Drop stale entries in the shared lock domain.
+
+    The lock domain lives outside the project tree so that locking does not pollute
+    ``git status`` / ``svn status``. Its entries are keyed by digests of *every*
+    project root and staging target ever seen on the machine, so they accumulate for
+    the lifetime of the machine: thousands of entries made directory listings slow and
+    wasted temp space. Retention rules:
+
+    * ``<digest>.publish-history-*.json`` — keep the newest ``history_keep`` per digest.
+    * ``*.lock`` — removed once *unheld* and older than ``stale_lock_hours``. An unheld
+      lock file is a leftover: writers re-create it with ``O_CREAT | O_EXCL``. Held
+      locks are never touched.
+    * ``<digest>.publish-transaction.json`` and
+      ``<digest>.publish-transaction.publish-artifacts-*`` — removed once older than
+      ``max_age_hours`` unless they belong to the *current* project (a pending journal
+      must be resolved with ``--recover`` instead of being deleted silently).
+    * anything else is left alone.
+
+    Deletion failures (a lock taken between the probe and the unlink, permission
+    errors) are recorded in ``skipped`` and the run continues.
+    """
+
+    keep_history = LOCK_DOMAIN_HISTORY_KEEP if history_keep is None else max(1, int(history_keep))
+    stale_hours = (
+        LOCK_DOMAIN_STALE_LOCK_HOURS if stale_lock_hours is None else float(stale_lock_hours)
+    )
+    max_age = LOCK_DOMAIN_MAX_AGE_HOURS if max_age_hours is None else float(max_age_hours)
+    parent = Path(lock_parent) if lock_parent is not None else lock_domain_root()
+    summary: dict[str, Any] = {
+        "lock_domain": str(parent),
+        "scanned": 0,
+        "kept": 0,
+        "in_use": 0,
+        "removed": {},
+        "protected": [],
+        "skipped": [],
+        "history_keep": keep_history,
+        "stale_lock_hours": stale_hours,
+        "max_age_hours": max_age,
+    }
+    if not parent.is_dir() or _is_link_or_reparse_path(parent):
+        return summary
+    current = project_sync_lock_path(project_root)
+    current_digest = current.stem
+    protected = {current.name}
+    protected.update(path.name for path in coordinator_publish_journal_paths(project_root).values())
+    now = time.time()
+    lock_cutoff = now - stale_hours * 3600.0
+    cutoff = now - max_age * 3600.0
+    histories: dict[str, list[tuple[float, Path]]] = {}
+    removable: list[tuple[str, Path, bool]] = []
+    try:
+        entries = sorted(parent.iterdir())
+    except OSError as exc:
+        summary["skipped"].append(f"{parent}: {exc}")
+        return summary
+    for entry in entries:
+        name = entry.name
+        if name in protected:
+            summary["protected"].append(name)
+            summary["kept"] += 1
+            continue
+        if _is_link_or_reparse_path(entry):
+            summary["kept"] += 1
+            continue
+        summary["scanned"] += 1
+        digest = name.split(".", 1)[0]
+        if COORDINATOR_HISTORY_MARKER in name:
+            try:
+                mtime = entry.lstat().st_mtime
+            except OSError:
+                summary["kept"] += 1
+                continue
+            histories.setdefault(digest, []).append((mtime, entry))
+            continue
+        if digest == current_digest:
+            summary["kept"] += 1
+            continue
+        try:
+            mtime = entry.lstat().st_mtime
+        except OSError:
+            summary["kept"] += 1
+            continue
+        if name.endswith(".lock"):
+            # Probe the advisory lock first: a *held* lock is authoritative evidence of a
+            # live process, while a free one is a leftover whatever its age. Only free
+            # locks are candidates, and only once they are older than the stale window.
+            if not lock_file_is_free(entry):
+                summary["in_use"] += 1
+                summary["kept"] += 1
+                continue
+            if mtime >= lock_cutoff:
+                summary["kept"] += 1
+                continue
+            removable.append(("lock", entry, False))
+            continue
+        if mtime >= cutoff:
+            summary["kept"] += 1
+            continue
+        if COORDINATOR_ARTIFACT_ROOT_MARKER in name:
+            removable.append(("artifact", entry, entry.is_dir()))
+        elif name.endswith(COORDINATOR_JOURNAL_SUFFIX):
+            removable.append(("journal", entry, False))
+        else:
+            summary["kept"] += 1
+    for digest, items in histories.items():
+        items.sort(key=lambda pair: pair[0], reverse=True)
+        for _, path in items[:keep_history]:
+            summary["kept"] += 1
+        for _, path in items[keep_history:]:
+            removable.append(("history", path, False))
+    removed: dict[str, int] = {}
+    for kind, path, is_dir in removable:
+        if dry_run:
+            removed[kind] = removed.get(kind, 0) + 1
+            continue
+        try:
+            if is_dir:
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        except OSError as exc:
+            summary["skipped"].append(f"{path.name}: {exc}")
+            continue
+        removed[kind] = removed.get(kind, 0) + 1
+    summary["removed"] = removed
+    summary["dry_run"] = dry_run
+    return summary
+
+
 @contextmanager
 def project_sync_lock(
     project_root: PathLike,
@@ -654,6 +853,7 @@ def _parse_json_float(value: str) -> float:
     return parsed
 
 
+@functools.lru_cache(maxsize=8192)
 def _contains_surrogate(value: str) -> bool:
     return any(0xD800 <= ord(character) <= 0xDFFF for character in value)
 
@@ -827,6 +1027,7 @@ def atomic_write_json(path: PathLike, value: Any) -> Path:
     return atomic_write_utf8(path, stable_json_dumps(value))
 
 
+@functools.lru_cache(maxsize=8192)
 def _validate_portable_path_segment(segment: str, path: str) -> None:
     if any(
         ord(character) < 32 or character in _WINDOWS_FORBIDDEN_CHARS
@@ -846,6 +1047,7 @@ def _validate_portable_path_segment(segment: str, path: str) -> None:
         )
 
 
+@functools.lru_cache(maxsize=16384)
 def validate_manifest_relative_path(
     relative_path: str | PurePosixPath,
 ) -> PurePosixPath:
@@ -1825,6 +2027,7 @@ def _document_record(
     fallback_synced_at: str,
     doc_contract_version: str | None = DOC_CONTRACT_VERSION,
     generator: str | None = None,
+    previous_entry: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     safe_path, raw, content = _read_project_document_bytes(root, relative_path)
     metadata = parse_document_metadata(
@@ -1836,19 +2039,31 @@ def _document_record(
         metadata.synced_at,
         f"file {relative_path!r} synced_at",
     )
+    file_sha256 = sha256_bytes(raw)
     record: dict[str, Any] = {
         "path": relative_path,
         "depth": safe_path.depth,
         "title": metadata.title,
         "status": metadata.status,
         "bytes": len(raw),
-        "sha256": sha256_bytes(raw),
+        "sha256": file_sha256,
         "synced_at": synced_at,
     }
-    if doc_contract_version is not None:
-        record["doc_contract_version"] = doc_contract_version
-    if generator is not None:
-        record["generator"] = generator
+    if (
+        isinstance(previous_entry, Mapping)
+        and previous_entry.get("sha256") == file_sha256
+    ):
+        prev_ver = previous_entry.get("doc_contract_version")
+        if isinstance(prev_ver, str) and prev_ver:
+            record["doc_contract_version"] = prev_ver
+        prev_gen = previous_entry.get("generator")
+        if isinstance(prev_gen, str) and prev_gen:
+            record["generator"] = prev_gen
+    else:
+        if doc_contract_version is not None:
+            record["doc_contract_version"] = doc_contract_version
+        if generator is not None:
+            record["generator"] = generator
     return record
 
 
@@ -1860,6 +2075,7 @@ def build_manifest(
     docs_root_label: str | None = None,
     doc_contract_version: str | None = DOC_CONTRACT_VERSION,
     generator: str | None = None,
+    previous_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic-order schema-v2 manifest from strict UTF-8 docs."""
 
@@ -1889,6 +2105,14 @@ def build_manifest(
             "docs_root label must be a non-empty NUL-free string"
         )
 
+    prev_by_path: dict[str, Mapping[str, Any]] = {}
+    if isinstance(previous_manifest, Mapping):
+        prev_files = previous_manifest.get("files")
+        if isinstance(prev_files, list):
+            for entry in prev_files:
+                if isinstance(entry, Mapping) and isinstance(entry.get("path"), str):
+                    prev_by_path[entry["path"]] = entry
+
     active_paths = discover_active_markdown_paths(root)
     if len(active_paths) > 1:
         max_workers = min(32, (os.cpu_count() or 4) * 4)
@@ -1901,6 +2125,7 @@ def build_manifest(
                         fallback_synced_at=synced_at,
                         doc_contract_version=doc_contract_version,
                         generator=effective_generator,
+                        previous_entry=prev_by_path.get(rel),
                     ),
                     active_paths,
                 )
@@ -1913,6 +2138,7 @@ def build_manifest(
                 fallback_synced_at=synced_at,
                 doc_contract_version=doc_contract_version,
                 generator=effective_generator,
+                previous_entry=prev_by_path.get(relative_path),
             )
             for relative_path in active_paths
         ]

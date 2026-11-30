@@ -1,6 +1,6 @@
 {
   "name": "@walvka-code/proj-doc-builder",
-  "version": "4.0.0",
+  "version": "4.4.0",
   "description": "DeepSeek Harness bundle for the proj-doc-builder skill: scan, validate and publish AI-readable project documentation with committed scan state.",
   "icon": "./icon.svg",
   "type": "module",

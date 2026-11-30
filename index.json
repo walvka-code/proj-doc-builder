@@ -60,10 +60,12 @@
       },
       "versions": [
         {
-          "version": "4.0.0",
-          "publishTimestamp": 1793861892,
+          "version": "4.4.0",
+          "publishTimestamp": 1796007325,
           "source": {
-            "type": "npm"
+            "type": "git",
+            "url": "https://github.com/walvka-code/proj-doc-builder",
+            "commit": "7cbf10096b8022d3cf496329b1a6b2508f78feb5"
           },
           "engines": {
             "dsh": ">=0.2.1-rc.5"

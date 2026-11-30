@@ -459,6 +459,7 @@ def test_missing_and_invalid_utf8_documents_return_complete_stable_results(
         "na",
         "known_issue_count",
         "known_issues",
+        "advisories",
         "critical_failed",
         "critical",
         "qualified",
