@@ -30,7 +30,12 @@ def _run(script: Path, cwd: Path, *args: str, allow_failure: bool = False) -> di
     env = {
         **os.environ,
         "PYTHONDONTWRITEBYTECODE": "1",
+        # The tools print Chinese diagnostics.  A Windows runner's default
+        # locale is cp1252, so the child needs a UTF-8 stdio encoding and this
+        # parent must decode with one too — otherwise subprocess capture raises
+        # UnicodeDecodeError and `stdout` comes back as None.
         "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
         "PYTHONPATH": str(_TOOLS),
     }
     proc = subprocess.run(
@@ -39,6 +44,8 @@ def _run(script: Path, cwd: Path, *args: str, allow_failure: bool = False) -> di
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
     assert allow_failure or proc.returncode == 0, (
