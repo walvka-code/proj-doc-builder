@@ -121,7 +121,7 @@ proj-doc-builder/                       # DSH bundle + plain-CLI repo
 ├── skills/proj-doc-builder/            # the skill itself
 │   ├── SKILL.md                        # entry contract: phases, safety rules, CLI
 │   ├── references/                     # templates, checklist, linking, Phase 4 ...
-│   ├── tests/                          # 414 pytest cases + conftest.py
+│   ├── tests/                          # 420 pytest cases + conftest.py
 │   └── tools/
 │       ├── _paths.py                   # sys.path bootstrap for subpackages
 │       ├── core/                       # contract, config, link math, CLAUDE index
@@ -252,12 +252,12 @@ Three things to know on Linux:
 ## Tests
 
 ```bash
-python -m pytest skills/proj-doc-builder/tests -q   # the Python tools (360 cases)
+python -m pytest skills/proj-doc-builder/tests -q   # the Python tools (420 cases)
 npm test                                            # the bundled provider + frontmatter reader
 npm run check                                       # manifest, patch, packaged files, market index
 ```
 
-**360 tests** (Windows: 354 passed / 6 skipped; on Linux only the Windows-handle-semantics tests
+**420 tests** (Windows: 414 passed / 6 skipped; on Linux only the Windows-handle-semantics tests
 flip to skipped). Everything runs in `tmp_path` — your real `project_docs/` is never touched. They
 pin **crash consistency**, not features:
 
