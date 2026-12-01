@@ -65,7 +65,7 @@
           "source": {
             "type": "git",
             "url": "https://github.com/walvka-code/proj-doc-builder",
-            "commit": "9ee7ff5c4730fb86e2b7161151b61326ba39c7aa"
+            "commit": "9a45a2b7d7ae8021d41c03af6411603ba6bb1447"
           },
           "engines": {
             "dsh": ">=0.2.1-rc.5"
