@@ -768,7 +768,9 @@ def _validate_documents(
     audit_failures: list[dict[str, Any]] = []
     known_issues: list[dict[str, Any]] = []
     advisories_list: list[dict[str, Any]] = []
-    by_check: dict[str, int] = {str(check_id): 0 for check_id in range(1, 10)}
+    by_check: dict[str, int] = {
+        str(check_id): 0 for check_id, *_rest in validate_doc.CHECKS
+    }
     skipped_missing_source: list[str] = []
     unchecked: list[str] = []
     entries = all_entries
@@ -4437,7 +4439,6 @@ def build_dry_run_summary(report: Mapping[str, Any]) -> dict[str, Any]:
         info = attribution[path]
         if not isinstance(info, Mapping):
             continue
-        counts = info.get("counts") or {}
         parts = []
         for label, key in (("新增", "added"), ("删除", "removed"), ("改动", "modified")):
             names = info.get(key) or []
@@ -4608,6 +4609,26 @@ def _heuristic_exclude_suggestions(root: Path) -> list[dict[str, str]]:
     return suggestions
 
 
+def _claude_md_skeleton(project_name: str) -> str:
+    """Minimal root ``CLAUDE.md`` with the six empty AUTO-GENERATED marker pairs.
+
+    ``--init`` used to stop after ``project_docs/`` and ``.projdoc.toml``, so the very
+    next dry-run died on "root CLAUDE.md cannot be resolved".  Creating the skeleton
+    keeps section names sourced from ``claude_doc_index`` so the markers can never
+    drift from what the index writer expects; the bodies stay empty for the user (or
+    the synchronizer, for ``doc-tree-instruction``) to fill.
+    """
+
+    lines = [f"# {project_name} — CLAUDE 工程索引", ""]
+    for section in claude_doc_index.REQUIRED_SECTIONS:
+        lines.append(claude_doc_index.section_start(section))
+        if section == claude_doc_index.DOC_TREE_SECTION:
+            lines.append("<!-- 本节由 proj-doc-builder 自动维护 -->")
+        lines.append(claude_doc_index.section_end(section))
+        lines.append("")
+    return "\n".join(lines)
+
+
 def init_project(root: str | os.PathLike[str] = ".") -> tuple[dict[str, Any], int]:
     """Initialize project_docs/ and a .projdoc.toml skeleton with heuristic excludes (#1)."""
 
@@ -4675,6 +4696,16 @@ def init_project(root: str | os.PathLike[str] = ".") -> tuple[dict[str, Any], in
         contract.atomic_write_utf8(config_path, "\n".join(lines))
         config_created = True
 
+    claude_path = resolved_root / "CLAUDE.md"
+    claude_created = False
+    if not os.path.lexists(claude_path):
+        if _is_reparse(claude_path):
+            raise SyncInputError(f"CLAUDE.md must not be a reparse point: {claude_path}")
+        contract.atomic_write_utf8(
+            claude_path, _claude_md_skeleton(resolved_root.name)
+        )
+        claude_created = True
+
     return (
         {
             "schema_version": RESULT_SCHEMA_VERSION,
@@ -4685,6 +4716,8 @@ def init_project(root: str | os.PathLike[str] = ".") -> tuple[dict[str, Any], in
             "project_docs_created": docs_created,
             "config_path": config_path.as_posix(),
             "config_created": config_created,
+            "claude_md_path": claude_path.as_posix(),
+            "claude_md_created": claude_created,
             "suggested_excludes": suggestions,
             "warnings": [],
             "errors": [],
@@ -5179,6 +5212,10 @@ def _emit(
         print(
             f".projdoc.toml: {'已生成' if result.get('config_created') else '已保留'} "
             f"({result.get('config_path')})"
+        )
+        print(
+            f"CLAUDE.md: {'已生成骨架' if result.get('claude_md_created') else '已保留'} "
+            f"({result.get('claude_md_path')})"
         )
         suggestions = result.get("suggested_excludes", [])
         if suggestions:

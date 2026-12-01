@@ -4,6 +4,55 @@ All notable changes to this project are recorded here. The skill version
 (`SKILL.md` frontmatter), the manifest producer version and the package version
 move together.
 
+## 4.5.1 — 2026-12-01
+
+Review-driven fixes to defects that shipped in 4.5.0. No format change: the manifest
+schema, `doc_contract_version` (`4.2`) and every documented flag stay the same, so a
+project synced under 4.5.0 needs no migration.
+
+### Fixed
+
+- **`--init` left the project unusable.** It created `project_docs/` and
+  `.projdoc.toml` but not the root `CLAUDE.md`, so the very next `--dry-run` died with
+  `root CLAUDE.md cannot be resolved`. `--init` now writes a six-block marker skeleton
+  (section names taken from `claude_doc_index.REQUIRED_SECTIONS`, so they cannot drift
+  from the index writer) and reports `CLAUDE.md: 已生成骨架`. An existing `CLAUDE.md`
+  is never touched.
+- **`本节不适用`理由被按字母裁剪.** The not-applicable reason stripper in
+  `validate_doc.py` held `\\n`/`\\t` as two literal backslashes, so the strip set was
+  the letters `n`/`t` instead of whitespace: a reason such as `nnnnnn` was reported as
+  missing. Whitespace is stripped now; 12 unit tests cover the escape and the
+  declaration forms.
+- **`load_docs.py` reported a contract version that never exists.**
+  `doc_contract_version` lives on each `files[]` entry, not at manifest top level, so
+  both `--mode brief` and `--mode overview` printed `contract: None`. Both modes now
+  aggregate the per-document values (`doc_contract_version` = newest,
+  `doc_contract_versions` = full list).
+- **`check_5` error text hard-coded three status icons** while five are valid;
+  the message now lists `STATUS_ICONS` itself (including `📦` and `❓`).
+- **The npm tarball shipped `__pycache__/*.pyc`** (44 files, 3.6 MB of a 5 MB
+  package; `npm` ignores `.npmignore` when `files` is present, so the exclusion lives
+  in `files` and `scripts/check-bundle.mjs` now fails if a byte-code cache is packed).
+- **`tools/phase4` was on `sys.path`**, which exposed `engine`, `journal`,
+  `cas_storage` and `platform_handles` as top-level modules. `tools/_paths.py` now adds
+  only the real subpackage dirs; `import phase4` still resolves through the tools root.
+- **The `phase4` facade bound private names through `getattr(_core, name, None)`**, so a
+  rename in `phase4_exit.py` would have silently turned `--recover`, journaling and
+  fsync into `None` no-ops instead of failing. Every alias is now a direct attribute
+  access with an import-time `assert hasattr(...)` guard naming the missing symbols.
+- **`expected_failures` check_id was capped at 9** in `.projdoc.toml`, so a project
+  could not whitelist a known issue on the v4.5 advisory checks 10/11/12. The cap is
+  now `1..12`, matching the real `CHECKS` table.
+- `check-bundle.mjs` no longer passes `shell: true` to `execFile` (removes the Node
+  DEP0190 warning on Windows) and reports the real tarball size: 51 files, ~1.4 MB.
+
+### Changed
+
+- `README.md` / `README.zh-CN.md` now state the real suite size (436 cases,
+  430 passed / 6 skipped on Windows) and `SKILL.md` documents `--init` creating the
+  `CLAUDE.md` skeleton, `validation.by_check` covering checks 1–12, and the
+  `tools/<subpackage>/` path convention.
+
 ## 4.5.0 — 2026-12-01
 
 Three changes to how much a document says, how fast a fresh conversation can read the

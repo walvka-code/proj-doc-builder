@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+import claude_doc_index
 import proj_doc_config
 import project_docs_contract as contract
 import scan_dirs
@@ -131,6 +132,34 @@ def test_init_project_creates_docs_and_heuristic_config(tmp_path: Path) -> None:
     assert exit_code2 == sync_project_docs.EXIT_OK
     assert result2["project_docs_created"] is False
     assert result2["config_created"] is False
+
+
+def test_init_project_creates_the_six_marker_claude_md(tmp_path: Path) -> None:
+    """``--init`` must leave the project ready for a dry-run.
+
+    Without a root CLAUDE.md the very next ``sync_project_docs.py --dry-run`` fails
+    with "root CLAUDE.md cannot be resolved", so init has to scaffold it.
+    """
+    _write(tmp_path / "src" / "app.py", "def run():\n    return 1\n")
+
+    result, exit_code = sync_project_docs.init_project(tmp_path)
+    assert exit_code == sync_project_docs.EXIT_OK
+    assert result["claude_md_created"] is True
+    claude_path = tmp_path / "CLAUDE.md"
+    assert claude_path.is_file()
+    text = claude_path.read_text(encoding="utf-8")
+    for section in claude_doc_index.REQUIRED_SECTIONS:
+        assert claude_doc_index.section_start(section) in text
+        assert claude_doc_index.section_end(section) in text
+    # The skeleton must satisfy the index writer's own contract.
+    claude_doc_index.validate_required_sections(text)
+
+    # A second run preserves the file, including anything the user appended.
+    claude_path.write_text(text + "\n用户补充\n", encoding="utf-8")
+    result2, exit_code2 = sync_project_docs.init_project(tmp_path)
+    assert exit_code2 == sync_project_docs.EXIT_OK
+    assert result2["claude_md_created"] is False
+    assert "用户补充" in claude_path.read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +388,12 @@ review_date = "2026-12-31"
     assert isinstance(val["by_check"], dict)
     assert val["known_issue_count"] >= 1
 
+    # v4.5: the aggregate must cover every check id the validator declares
+    # (1-12), not the stale 1-9 range, otherwise advisory failures vanish.
+    expected_ids = {str(check_id) for check_id, *_rest in validate_doc.CHECKS}
+    assert set(val["by_check"]) == expected_ids
+    assert {"10", "11", "12"} <= set(val["by_check"])
+
 
 # ---------------------------------------------------------------------------
 # #2, #3, #11, #17: summary, first_run, scaffold-dump, diff
@@ -516,6 +551,41 @@ exlude_paths = ["typo/*"]
         """
 strict_config = true
 future_top_key = 123
+""".lstrip(),
+    )
+    with pytest.raises(proj_doc_config.ConfigError):
+        proj_doc_config.load_project_config(tmp_path)
+
+
+def test_expected_failures_accepts_v4_5_advisory_check_ids(tmp_path: Path) -> None:
+    """``check_id`` must accept the v4.5 advisory checks 10/11/12, not just 1..9."""
+    _write(
+        tmp_path / ".projdoc.toml",
+        """
+[[validation.expected_failures]]
+path = "pkg.md"
+check_id = 10
+reason = "数据与状态 section not yet filled"
+review_date = "2026-12-01"
+
+[[validation.expected_failures]]
+path = "pkg.md"
+check_id = 12
+reason = "变更与迁移注意 section deferred"
+""".lstrip(),
+    )
+    cfg = proj_doc_config.load_project_config(tmp_path)
+    ids = {rule.check_id for rule in cfg.validation.expected_failures}
+    assert ids == {10, 12}
+
+    # 13 is still out of range
+    _write(
+        tmp_path / ".projdoc.toml",
+        """
+[[validation.expected_failures]]
+path = "x.md"
+check_id = 13
+reason = "too far"
 """.lstrip(),
     )
     with pytest.raises(proj_doc_config.ConfigError):

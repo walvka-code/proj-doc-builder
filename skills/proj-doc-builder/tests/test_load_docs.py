@@ -273,6 +273,33 @@ def test_brief_returns_abstract_and_per_document_summaries(tmp_path: Path) -> No
     assert result["hints"]["drill_down"].startswith("--mode target")
 
 
+def test_brief_and_overview_report_contract_version_from_per_file_entries(
+    tmp_path: Path,
+) -> None:
+    """The manifest stores ``doc_contract_version`` on each file entry, never at top
+    level.  Both loaders must aggregate that field rather than read a phantom key."""
+    project = _project(tmp_path)
+
+    for mode in ("brief", "overview"):
+        result, exit_code = load_docs.execute(project, mode=mode)
+        assert exit_code == load_docs.EXIT_OK
+        versions = result["manifest"]["doc_contract_versions"]
+        assert versions == [contract.DOC_CONTRACT_VERSION]
+        assert result["manifest"]["doc_contract_version"] == contract.DOC_CONTRACT_VERSION
+
+
+def test_contract_versions_sort_numerically_not_lexically() -> None:
+    """4.10 must come after 4.2, not before (naive ``sorted`` would misorder)."""
+    entries = [
+        {"doc_contract_version": "4.10"},
+        {"doc_contract_version": "4.2"},
+        {"doc_contract_version": "4.1"},
+        {"doc_contract_version": None},
+        {"doc_contract_version": ""},
+    ]
+    assert load_docs._contract_versions(entries) == ["4.1", "4.2", "4.10"]
+
+
 def test_brief_bounds_summary_length_per_document(tmp_path: Path) -> None:
     project = _project(tmp_path)
 

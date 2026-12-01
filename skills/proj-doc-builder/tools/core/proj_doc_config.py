@@ -227,9 +227,9 @@ def _parse_expected_failures(raw: Any) -> tuple[ExpectedFailureRule, ...]:
                 f"validation.expected_failures[{index}].path is invalid: {raw_path!r}"
             )
         check_id = item.get("check_id")
-        if type(check_id) is not int or not (1 <= check_id <= 9):
+        if type(check_id) is not int or not (1 <= check_id <= 12):
             raise ConfigError(
-                f"validation.expected_failures[{index}].check_id must be an integer 1..9"
+                f"validation.expected_failures[{index}].check_id must be an integer 1..12"
             )
         reason = item.get("reason")
         if not isinstance(reason, str) or not reason.strip():

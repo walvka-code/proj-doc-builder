@@ -12,7 +12,7 @@ apply_quarantine = _core.apply_quarantine
 quarantine_candidates = _core.apply_quarantine
 restore_receipt = _core.restore_receipt
 pending_recovery_status = _core.pending_recovery_status
-recover_pending_transactions = getattr(_core, "_recover_pending_transaction", None)
+recover_pending_transactions = _core._recover_pending_transaction
 main = _core.main
 
 __all__ = [
@@ -26,3 +26,10 @@ __all__ = [
     "recover_pending_transactions",
     "main",
 ]
+
+# Fail at import time if a private name the facade exposes was renamed
+# or removed from ``phase4_exit`` — a silent ``None`` alias would turn
+# recovery, journaling and fsync into no-ops that report nothing.
+assert hasattr(_core, '_recover_pending_transaction'), (
+    "phase4 facade drifted from phase4_exit; missing: " + ", ".join(n for n in ['_recover_pending_transaction'] if not hasattr(_core, n))
+)

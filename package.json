@@ -1,6 +1,6 @@
 {
   "name": "@walvka-code/proj-doc-builder",
-  "version": "4.5.0",
+  "version": "4.5.1",
   "description": "DeepSeek Harness bundle for the proj-doc-builder skill: scan, validate and publish AI-readable project documentation with committed scan state.",
   "icon": "./icon.svg",
   "type": "module",
@@ -18,7 +18,10 @@
     "icon.svg",
     "locale/*.json",
     "README.md",
-    "skills/**/*"
+    "skills/**/*",
+    "!skills/**/__pycache__",
+    "!skills/**/__pycache__/**",
+    "!skills/**/*.pyc"
   ],
   "keywords": [
     "dsh-bundle",

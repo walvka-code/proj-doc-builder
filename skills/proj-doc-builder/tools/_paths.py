@@ -14,7 +14,11 @@ import sys
 from pathlib import Path
 
 _TOOLS_ROOT = Path(__file__).resolve().parent
-_SUBPACKAGES = ("core", "scan", "validate", "pipeline", "reader", "phase4")
+# ``phase4`` is a real package imported as ``import phase4``; only the tools root
+# needs to be on the path for it.  Its modules are never imported flat, so adding
+# the directory itself would inject ``engine``/``journal``/... into the top-level
+# namespace for no reason.
+_SUBPACKAGES = ("core", "scan", "validate", "pipeline", "reader")
 
 
 def install(tools_root: str | Path | None = None) -> Path:

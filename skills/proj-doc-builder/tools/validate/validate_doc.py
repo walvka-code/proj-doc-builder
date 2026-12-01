@@ -1034,7 +1034,7 @@ def check_5_status(
         return False, context.profile_mismatch
     icons = [icon for icon in STATUS_ICONS if icon in section_text]
     if len(icons) != 1:
-        return False, "状态段必须且只能包含一个有效图标（✅/🔶/⬜）"
+        return False, f"状态段必须且只能包含一个有效图标（{'/'.join(STATUS_ICONS)}）"
     profile = context.profile if context is not None else PROFILE_STANDARD
     icon = icons[0]
     if profile == PROFILE_PLACEHOLDER and icon != "⬜":
@@ -1356,7 +1356,7 @@ def _check_rich_section(
     if not stripped:
         return False, f"## {label} 段为空"
     if "本节不适用" in stripped:
-        reason = stripped.split("本节不适用", 1)[1].strip(" ：:—-・·、,，.。;；\\n\\t")
+        reason = stripped.split("本节不适用", 1)[1].strip(" ：:—-・·、,，.。;；\n\t")
         if len(reason) < 6:
             return False, f"## {label} 声明不适用但未给出具体理由"
         return True, f"## {label} 已声明不适用（理由 {len(reason)} 字）"

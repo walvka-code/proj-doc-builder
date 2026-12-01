@@ -954,7 +954,7 @@ def test_candidate_commit_classifies_installed_post_replace_failure(
     real_atomic_write = contract.atomic_write_json
 
     def interrupt_after_install(path: Path, value: dict) -> Path:
-        installed = real_atomic_write(path, value)
+        real_atomic_write(path, value)
         raise KeyboardInterrupt("after-install")
 
     monkeypatch.setattr(contract, "atomic_write_json", interrupt_after_install)

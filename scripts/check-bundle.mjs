@@ -9,8 +9,13 @@
  */
 import assert from "node:assert/strict";
 import { readdir, readFile, stat } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+const execFileAsync = promisify(execFile);
 
 const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = PKG_DIR;
@@ -119,6 +124,53 @@ await check("market index describes this package", async () => {
     assert.equal(version.source.type, "npm");
   }
   assert.ok(index.plugins.length > 0);
+});
+
+/**
+ * Resolve an npm invocation that `execFile` can spawn directly.
+ *
+ * npm is a `.cmd` shim on Windows, which `execFile` cannot start without a
+ * shell; `shell: true` is discouraged (DEP0190).  Prefer npm's JavaScript
+ * entry point run under the current node binary and only fall back to the
+ * shim through `cmd.exe /c` when no JS entry point can be located.
+ */
+const resolveNpmCommand = (args) => {
+  const candidates = [];
+  const { npm_execpath: execPath } = process.env;
+  if (execPath && execPath.endsWith(".js")) {
+    candidates.push(execPath);
+  }
+  candidates.push(
+    join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js"),
+    join(dirname(process.execPath), "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+  );
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return [process.execPath, [candidate, ...args]];
+    }
+  }
+  if (process.platform === "win32") {
+    return ["cmd.exe", ["/c", "npm", ...args]];
+  }
+  return ["npm", args];
+};
+
+await check("packaged tarball carries no byte-code caches", async () => {
+  const [command, args] = resolveNpmCommand(["pack", "--dry-run", "--json"]);
+  const { stdout } = await execFileAsync(command, args, {
+    cwd: PKG_DIR,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  const [tarball] = JSON.parse(stdout.slice(stdout.indexOf("[")));
+  const files = tarball.files.map((entry) => entry.path);
+  const caches = files.filter((path) => path.includes("__pycache__") || path.endsWith(".pyc"));
+  assert.deepEqual(caches, [], `the tarball ships byte-code caches: ${caches.slice(0, 5).join(", ")}`);
+  const shipped = files.filter((path) => path.startsWith("skills/proj-doc-builder/tools/"));
+  assert.ok(shipped.some((path) => path.endsWith("/_paths.py")), "tools/_paths.py is not packaged");
+  assert.ok(
+    shipped.some((path) => path.endsWith("/pipeline/sync_project_docs.py")),
+    "the sync coordinator is not packaged",
+  );
 });
 
 if (failures.length > 0) {

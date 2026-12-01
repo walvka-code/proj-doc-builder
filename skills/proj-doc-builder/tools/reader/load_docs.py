@@ -190,6 +190,7 @@ def overview(
             item["sections"] = [item_["title"] for item_ in split_sections(content)][:sections]
         documents.append(item)
 
+    contract_versions = _contract_versions(entries)
     result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "ok": True,
@@ -202,6 +203,8 @@ def overview(
             "last_synced": manifest.get("last_synced"),
             "total": manifest.get("total"),
             "depth_counts": manifest.get("depth_counts"),
+            "doc_contract_version": contract_versions[-1] if contract_versions else None,
+            "doc_contract_versions": contract_versions,
         },
         "counts": {
             "documents": len(entries),
@@ -261,6 +264,30 @@ def _section_body(content: str, title: str) -> str:
     return ""
 
 
+def _version_key(value: str) -> tuple[tuple[int, object], ...]:
+    """Order dotted version strings numerically when every part is an integer."""
+
+    key: list[tuple[int, object]] = []
+    for chunk in str(value).split("."):
+        key.append((0, int(chunk)) if chunk.isdigit() else (1, chunk))
+    return tuple(key)
+
+
+def _contract_versions(entries: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Distinct per-document ``doc_contract_version`` values, oldest first.
+
+    The manifest records the contract version on each file entry (so unchanged
+    documents keep the version they were written under), never at top level.
+    """
+
+    seen = {
+        str(entry.get("doc_contract_version"))
+        for entry in entries
+        if entry.get("doc_contract_version") not in (None, "")
+    }
+    return sorted(seen, key=_version_key)
+
+
 def _document_summary(docs_root: Path, relative: str, summary_chars: int) -> str:
     try:
         content = contract.read_project_document(docs_root, relative)
@@ -318,6 +345,7 @@ def brief(
         )
 
     subsystems = [item for item in documents if (item.get("depth") or 0) <= 1]
+    contract_versions = _contract_versions(entries)
     result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "ok": True,
@@ -330,7 +358,8 @@ def brief(
             "last_synced": manifest.get("last_synced"),
             "total": manifest.get("total"),
             "depth_counts": manifest.get("depth_counts"),
-            "doc_contract_version": manifest.get("doc_contract_version"),
+            "doc_contract_version": contract_versions[-1] if contract_versions else None,
+            "doc_contract_versions": contract_versions,
         },
         "abstract": abstract,
         "counts": {
@@ -556,7 +585,7 @@ def _emit(result: Mapping[str, Any], *, as_json: bool) -> None:
             f"工程速览  documents: {result['counts']['documents']} "
             f"(summarized {result['counts']['summarized']}) "
             f"generation: {manifest.get('generation_id')} "
-            f"contract: {manifest.get('doc_contract_version')}"
+            f"contract: {', '.join(result['manifest']['doc_contract_versions']) or 'unknown'}"
         )
         if result.get("abstract"):
             print("\n摘要:")

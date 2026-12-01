@@ -8,7 +8,7 @@ description: >
   以及「发现漂移要登记而不是粉饰」的纪律。
   Triggers: "同步文档", "project_docs", "文档树", "CLAUDE.md", "generate docs",
   "sync docs", "validate docs", "文档漂移", "权威顺序", "索引不是权威"
-version: "4.5"
+version: "4.5.1"
 disable-model-invocation: false
 user-invocable: true
 allowed-tools:
@@ -23,7 +23,8 @@ allowed-tools:
 
 > **路径约定（必读）**：下文 `<skill-dir>` 指本 `SKILL.md` 所在目录的**绝对路径**——
 > 技能加载结果里的 `Base directory for this skill` 就是它。所有命令都在**项目根**执行，
-> 因此脚本一律写成 `<skill-dir>/tools/xxx.py`；路径含空格时必须保留示例中的双引号。
+> 因此脚本一律写成 `<skill-dir>/tools/<子包>/<脚本>.py`（v4.5 起按职责分 `core/` `scan/` `validate/` `pipeline/` `reader/`；`phase4_exit.py` 仍在 `tools/` 根）；
+> 路径含空格时必须保留示例中的双引号。
 > 技能以 DSH bundle 安装时 `<skill-dir>` 在 profile 的包目录内，以项目技能安装时它是
 > `<项目根>/.dsh/skills/` 下的同名目录——两种布局下本文命令都成立。
 
@@ -87,12 +88,12 @@ $env:PYTHONIOENCODING='utf-8'
 python "<skill-dir>/tools/pipeline/sync_project_docs.py" . --init
 ```
 
-`--init` 会自动创建 `project_docs/`（若不存在），并基于启发式规则（产物/报告目录名、单目录 >100 文件、高占比数据文件且无源码）生成带注释建议的 `.projdoc.toml` 骨架。
+`--init` 会自动创建 `project_docs/`（若不存在），基于启发式规则（产物/报告目录名、单目录 >100 文件、高占比数据文件且无源码）生成带注释建议的 `.projdoc.toml` 骨架，并生成根 `CLAUDE.md` 六大区块骨架（仅当文件不存在；已有文件原样保留）。执行完 `--init` 即可直接进入 Phase 1 dry-run。
 
 确认：
 
 - `project_docs/` 是项目根下的真实目录；
-- 根 `CLAUDE.md` 是真实普通文件；
+- 根 `CLAUDE.md` 是真实普通文件，且含 `doc-tree-instruction`、`project-overview`、`common-commands`、`architecture`、`test-structure`、`dependencies` 六对 `<!-- AUTO-GENERATED v3.0: <section> START/END -->` marker（`--init` 生成的骨架已满足该契约，只自动改写 `doc-tree-instruction` 一节）；
 - 没有正在进行的其他 sync/quarantine/restore，也没有待恢复的固定 `prepared`/`ready` Phase 4 journal、legacy journal、publication temp、detached artifact 或 coordinator publish journal；
 - 不读取或执行项目自有的计划/反馈目录（若存在）；文档读取方在运行时严格只读，不回写业务文件。
 
@@ -124,7 +125,7 @@ python "<skill-dir>/tools/pipeline/sync_project_docs.py" . --dry-run --diff --su
 - `scan.worklist.scaffold`：包含校验器同口径的 `recommended_profile`、`profile_basis`、`inventory_files`、`inventory_subdirs`、`is_boundary` 与 `precomputed_links`（大仓库批量生成见 `references/batch-generation.md`）；
 - 配合 `--scaffold-dump` 时每条 `direct_files[]` 还带 `facts`（`kind` / `lines` / `symbols` / `keys` / `headings` / `first_line`），生成器据此写"关键内容"而不必猜文件名；普通 dry-run 报告里不含 `facts`，避免撑大输出；
 - `scan.candidate_generation_id`：candidate 绑定；
-- `validation.by_check`：按检查项 1–9 聚合的失败计数；
+- `validation.by_check`：按检查项 1–12 聚合的失败计数（10/11/12 为 v4.5 新增的 advisory 检查）；
 - `validation.blocking_failures`：变化文档的阻断错误；
 - `validation.audit_failures`：未变化历史文档的非阻断审计；
 - `validation.known_issues`：命中 `.projdoc.toml` 中 `[[validation.expected_failures]]` 的已知例外；

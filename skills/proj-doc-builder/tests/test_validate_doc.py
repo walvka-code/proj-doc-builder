@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Focused tests for ``tools/validate_doc.py``."""
+"""Focused tests for ``tools/validate/validate_doc.py``."""
 
 from __future__ import annotations
 
@@ -597,3 +597,116 @@ def test_cli_exit_policy_distinguishes_advisory_strict_and_critical(
     assert critical_exit == validator.EXIT_VALIDATION_FAILED
     assert json.loads(critical_output.out)["critical_failed"] >= 1
     assert critical_output.err == ""
+
+
+def _rich_section_doc(section: str, body: str) -> str:
+    """Minimal standard-profile document carrying one v4.5 rich section."""
+
+    return (
+        "# 模块文档\n\n## 概述\n\n"
+        + STANDARD_OVERVIEW
+        + "\n\n## 数据与状态\n\n"
+        + (body if section == "数据与状态" else "状态落在 `_manifest.json`，无进程内缓存。\n进程退出后由磁盘文件恢复。")
+        + "\n\n## 性能与资源特征\n\n"
+        + (body if section == "性能与资源特征" else "按目录数线性扫描，复杂度 O(n)。\n单次运行内存占用与文档数成正比。")
+        + "\n\n## 变更与迁移注意\n\n"
+        + (body if section == "变更与迁移注意" else "契约版本变化时先跑 `--upgrade-plan` 查看差异。\n再用 `--migrate-manifest` 迁移旧清单。")
+        + "\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("check", "section"),
+    [
+        (validator.check_10_data_state, "数据与状态"),
+        (validator.check_11_perf_resources, "性能与资源特征"),
+        (validator.check_12_change_migration, "变更与迁移注意"),
+    ],
+)
+def test_rich_sections_accept_declared_not_applicable_with_reason(check, section) -> None:
+    content = _rich_section_doc(section, "本节不适用：该目录只做纯函数计算，不持有任何持久化数据。")
+
+    ok, detail = check(content)
+
+    assert ok is True, detail
+    assert "不适用" in detail
+
+
+@pytest.mark.parametrize(
+    ("check", "section"),
+    [
+        (validator.check_10_data_state, "数据与状态"),
+        (validator.check_11_perf_resources, "性能与资源特征"),
+        (validator.check_12_change_migration, "变更与迁移注意"),
+    ],
+)
+def test_rich_sections_reject_not_applicable_without_reason(check, section) -> None:
+    content = _rich_section_doc(section, "本节不适用：")
+
+    ok, detail = check(content)
+
+    assert ok is False
+    assert "未给出具体理由" in detail
+
+
+def test_rich_section_reason_strips_whitespace_not_letters() -> None:
+    """Regression: the not-applicable reason stripper must trim whitespace and
+    punctuation, never the ASCII letters n/t (a prior build used ``\\n\\t``
+    in the source, which Python evaluated to backslash+n and stripped letters)."""
+
+    reason = "nnnnnn"
+    assert len(reason) == 6
+    content = _rich_section_doc("数据与状态", f"本节不适用：{reason}")
+
+    ok, detail = validator.check_10_data_state(content)
+
+    assert ok is True, detail
+    assert "不适用" in detail
+
+
+def test_rich_section_reason_trims_trailing_newline() -> None:
+    """A reason followed by stray whitespace must still be measured by its text."""
+
+    content = _rich_section_doc(
+        "数据与状态",
+        "本节不适用：该模块不落盘任何运行期状态\n\n",
+    )
+
+    ok, detail = validator.check_10_data_state(content)
+
+    assert ok is True, detail
+
+
+@pytest.mark.parametrize(
+    ("check", "section"),
+    [
+        (validator.check_10_data_state, "数据与状态"),
+        (validator.check_11_perf_resources, "性能与资源特征"),
+        (validator.check_12_change_migration, "变更与迁移注意"),
+    ],
+)
+def test_rich_sections_reject_short_body(check, section) -> None:
+    content = _rich_section_doc(section, "只有一句话。")
+
+    ok, detail = check(content)
+
+    assert ok is False
+    assert "过短" in detail or "2 句" in detail
+
+
+def test_rich_sections_are_skipped_for_placeholder_profile() -> None:
+    context = validator._ValidationContext(
+        doc_path=Path("placeholder.md"),
+        docs_root=Path("project_docs"),
+        doc_relative="placeholder.md",
+        project_root=Path("."),
+        source_dir=None,
+        source_files=None,
+        source_subdirs=None,
+        profile=validator.PROFILE_PLACEHOLDER,
+    )
+
+    ok, detail = validator.check_10_data_state("# 占位\n", context=context)
+
+    assert ok is True
+    assert "placeholder" in detail

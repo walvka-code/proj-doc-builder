@@ -19,7 +19,6 @@ _paths.install()
 import argparse
 import ast
 import json
-import os
 import re
 import sys
 from datetime import datetime, timezone

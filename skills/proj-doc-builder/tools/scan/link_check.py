@@ -23,7 +23,7 @@ from typing import Any, Sequence
 from project_docs_contract import (
     LinkDisposition,
     PathConflictError,
-    PathValidationError,
+    PathValidationError,  # noqa: F401 — re-exported; callers raise/catch via link_check
     ProjectDocsContractError,
     configure_stdio_utf8,
     discover_active_markdown_paths,
