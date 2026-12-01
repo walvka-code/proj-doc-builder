@@ -29,6 +29,10 @@ TOOLS = Path(__file__).resolve().parents[1] / "tools"
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
+import _paths  # noqa: E402
+
+_paths.install(TOOLS)
+
 import gen_docs_from_scaffold as doc_gen  # noqa: E402
 import project_docs_contract as contract  # noqa: E402
 import sync_project_docs  # noqa: E402
@@ -96,7 +100,7 @@ def test_prune_counts_held_lock_as_in_use(tmp_path: Path) -> None:
             "-c",
             (
                 "import sys, time\n"
-                f"sys.path.insert(0, {str(TOOLS)!r})\n"
+                f"sys.path.insert(0, {str(TOOLS / 'core')!r})\n"
                 "import project_docs_contract as c\n"
                 f"lock = c.ExclusiveFileLock({str(held)!r})\n"
                 "lock.acquire()\n"
@@ -222,7 +226,7 @@ def test_prune_locks_cli_dry_run(tmp_path: Path) -> None:
     completed = subprocess.run(
         [
             sys.executable,
-            str(TOOLS / "sync_project_docs.py"),
+            str(TOOLS / "pipeline" / "sync_project_docs.py"),
             str(root),
             "--prune-locks",
             "--dry-run",

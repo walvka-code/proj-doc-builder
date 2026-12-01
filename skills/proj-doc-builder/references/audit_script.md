@@ -4,7 +4,7 @@
 >
 > ```powershell
 > $env:PYTHONIOENCODING='utf-8'
-> python "<skill-dir>/tools/validate_doc.py" --audit-inventory . --json
+> python "<skill-dir>/tools/validate/validate_doc.py" --audit-inventory . --json
 > ```
 >
 > 下方保留等效独立脚本模板以供参考。

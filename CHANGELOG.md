@@ -4,6 +4,62 @@ All notable changes to this project are recorded here. The skill version
 (`SKILL.md` frontmatter), the manifest producer version and the package version
 move together.
 
+## 4.5.0 — 2026-12-01
+
+Three changes to how much a document says, how fast a fresh conversation can read the
+project, and where the files live. The skill version (`SKILL.md`), the manifest
+producer version and the package version move together; `doc_contract_version` moves
+`4.1` → `4.2` because the required document shape changed.
+
+### Added
+
+- **Three new required sections** in the standard document template:
+  `## 数据与状态` (persisted files, formats, ownership, lifecycle),
+  `## 性能与资源特征` (measured or bounded cost, scale assumptions, what degrades), and
+  `## 变更与迁移注意` (what a future reader must know before changing the unit).
+  Each accepts an explicit `本节不适用：<≥6 字理由>` escape instead of a hollow
+  paragraph. Enforced by new checks 10–12 in `validate_doc.py` (advisory severity, so
+  an audit of untouched documents warns instead of blocking).
+- **`load_docs.py --mode brief`**: a new default-ish orientation mode that verifies the
+  manifest, then returns the project abstract, the top-level subsystems with a one-line
+  role for each, and every remaining document condensed to `--summary-chars`
+  (default 240) within a `--max-chars` budget (default 16000). Omissions are reported
+  as `omitted.documents` with the budget that caused them, and `hints` names the
+  drill-down commands. This is the "open a new conversation and understand the project
+  in one call" path; `overview` and `target` are unchanged.
+- **`tools/_paths.py`** and a uniform bootstrap block: every CLI script now installs the
+  tool subpackage directories on `sys.path` before importing siblings, so the flat
+  `import scan_dirs` style keeps working from any cwd.
+
+### Changed
+
+- **`tools/` is split into responsibility subpackages**: `core/` (contract, config, link
+  math, CLAUDE index), `scan/` (directory scan, link check, marker normalization),
+  `validate/` (`validate_doc.py`), `pipeline/` (sync coordinator, scaffold generator),
+  `reader/` (`load_docs.py`), plus the existing `phase4/`. `phase4_exit.py` stays at the
+  `tools/` root as the Phase 4 CLI entry. Every documented command path, the bundle
+  check and the READMEs follow the new layout.
+- **`概述` threshold raised from 3–4 sentences to 8–10** (failing below 8), with an
+  explicit angle list (定位 / 输入 / 核心处理 / 输出 / 边界 / 失败模式) and a
+  four-entity floor. `gen_docs_from_scaffold.py` emits the fuller overview and the three
+  new sections instead of leaving them to the writer.
+- **Boilerplate blacklist extended** with five more hollow phrases
+  (性能良好 / 性能优异 / 高可靠性与高可用性 / 提供必要的支撑功能 /
+  相关数据与状态管理 / 相关性能与资源特征).
+- **READMEs** gained a real repository-layout tree, including the `tools/` subpackages
+  and the `assets/` + `icon.svg` split.
+
+### Compatibility
+
+- `doc_contract_version` is now `4.2`. A manifest carrying `4.1` still loads; run
+  `--upgrade-plan` to see what the move requires, then `--migrate-manifest`.
+- Existing documents that satisfy 4.1 keep working unchanged: the new checks and the
+  higher sentence floor are advisory for untouched files, and strict only for documents
+  the current run actually rewrites. Regenerating a document raises it to 4.2 shape.
+- `tools/*.py` paths in the docs are now `tools/<subpackage>/*.py`. There is no
+  compatibility shim: any external script that hardcodes `tools/sync_project_docs.py`
+  or `tools/load_docs.py` must use `tools/pipeline/` or `tools/reader/`.
+
 ## 4.4.0 — 2026-11-30
 
 One release for the whole 4.1–4.4 line: scanner and content optimizations, the

@@ -8,7 +8,7 @@ description: >
   以及「发现漂移要登记而不是粉饰」的纪律。
   Triggers: "同步文档", "project_docs", "文档树", "CLAUDE.md", "generate docs",
   "sync docs", "validate docs", "文档漂移", "权威顺序", "索引不是权威"
-version: "4.4"
+version: "4.5"
 disable-model-invocation: false
 user-invocable: true
 allowed-tools:
@@ -19,13 +19,19 @@ allowed-tools:
   - Grep
 ---
 
-# proj_doc_builder v4.4 — 分阶段生成与确定性发布
+# proj_doc_builder v4.5 — 分阶段生成与确定性发布
 
 > **路径约定（必读）**：下文 `<skill-dir>` 指本 `SKILL.md` 所在目录的**绝对路径**——
 > 技能加载结果里的 `Base directory for this skill` 就是它。所有命令都在**项目根**执行，
 > 因此脚本一律写成 `<skill-dir>/tools/xxx.py`；路径含空格时必须保留示例中的双引号。
 > 技能以 DSH bundle 安装时 `<skill-dir>` 在 profile 的包目录内，以项目技能安装时它是
 > `<项目根>/.dsh/skills/` 下的同名目录——两种布局下本文命令都成立。
+
+> **工具目录分层**：`tools/` 按职责分为 `core/`（契约、配置、链接计算、CLAUDE 索引）、
+> `scan/`（目录扫描、链接检查、marker 归一）、`validate/`（文档质量校验）、`pipeline/`
+> （同步协调器与脚手架生成器）、`reader/`（加载器）和 `phase4/`（阶段四审计实现，
+> CLI 入口仍在 `tools/phase4_exit.py`）。各子包保持平级 `import`，由 `tools/_paths.py`
+> 在脚本启动时把子包目录加入 `sys.path`；新增脚本须照抄同样的引导块。
 
 本 skill 分为两类工作：
 
@@ -52,18 +58,18 @@ allowed-tools:
 
 | 工具 | 职责 |
 |---|---|
-| `<skill-dir>/tools/proj_doc_config.py` | 统一加载项目根目录可选 `.projdoc.toml`（扫描排除规则、CLAUDE 索引预算/折叠、发布历史保留上限、校验词表与已知失败白名单、`strict_config`） |
-| `<skill-dir>/tools/project_docs_contract.py` | 路径、UTF-8、严格 JSON、链接、manifest（含 `doc_contract_version` / `--migrate-manifest`）、锁和原子写的唯一契约 |
-| `<skill-dir>/tools/scan_dirs.py` | 内容哈希目录快照；生成 candidate，不提前推进 committed baseline |
-| `<skill-dir>/tools/compute_link.py` | 计算或验证单个/批量相对文档链接 |
-| `<skill-dir>/tools/validate_doc.py` | standard / placeholder profile 文档质量检查与全量并行文件清单审计（`--audit-inventory`），只报告不修改 |
-| `<skill-dir>/tools/link_check.py` | 全库只读链接检查；**不生成 manifest** |
-| `<skill-dir>/tools/normalize_markers.py` | 仅规范化可精确识别的历史损坏 marker |
-| `<skill-dir>/tools/claude_doc_index.py` | 只从候选 manifest 生成 `doc-tree-instruction` |
+| `<skill-dir>/tools/core/proj_doc_config.py` | 统一加载项目根目录可选 `.projdoc.toml`（扫描排除规则、CLAUDE 索引预算/折叠、发布历史保留上限、校验词表与已知失败白名单、`strict_config`） |
+| `<skill-dir>/tools/core/project_docs_contract.py` | 路径、UTF-8、严格 JSON、链接、manifest（含 `doc_contract_version` / `--migrate-manifest`）、锁和原子写的唯一契约 |
+| `<skill-dir>/tools/scan/scan_dirs.py` | 内容哈希目录快照；生成 candidate，不提前推进 committed baseline |
+| `<skill-dir>/tools/core/compute_link.py` | 计算或验证单个/批量相对文档链接 |
+| `<skill-dir>/tools/validate/validate_doc.py` | standard / placeholder profile 文档质量检查与全量并行文件清单审计（`--audit-inventory`），只报告不修改 |
+| `<skill-dir>/tools/scan/link_check.py` | 全库只读链接检查；**不生成 manifest** |
+| `<skill-dir>/tools/scan/normalize_markers.py` | 仅规范化可精确识别的历史损坏 marker |
+| `<skill-dir>/tools/core/claude_doc_index.py` | 只从候选 manifest 生成 `doc-tree-instruction` |
 | `<skill-dir>/tools/phase4_exit.py` | fail-closed 报告、显式 quarantine、receipt restore 和持久 journal recovery；不删除活动文档 |
-| `<skill-dir>/tools/sync_project_docs.py` | staging、闸门、统一根锁、发布、自动备份回滚（`--restore`）、单文档重生成（`--regenerate`）与排除建议（`--suggest-excludes`）的唯一协调器 |
-| `<skill-dir>/tools/gen_docs_from_scaffold.py` | 消费 `--scaffold-dump` JSON 的内置参考批量生成器，打通 `init → scaffold-dump → gen → apply` 四步流程 |
-| `<skill-dir>/tools/load_docs.py` | 加载器（只读）：先校验 manifest 与文档完全一致，再输出工程概览或单份文档/单节——给新对话一个入口 |
+| `<skill-dir>/tools/pipeline/sync_project_docs.py` | staging、闸门、统一根锁、发布、自动备份回滚（`--restore`）、单文档重生成（`--regenerate`）与排除建议（`--suggest-excludes`）的唯一协调器 |
+| `<skill-dir>/tools/pipeline/gen_docs_from_scaffold.py` | 消费 `--scaffold-dump` JSON 的内置参考批量生成器，打通 `init → scaffold-dump → gen → apply` 四步流程 |
+| `<skill-dir>/tools/reader/load_docs.py` | 加载器（只读）：先校验 manifest 与文档完全一致，再输出工程速览（`--mode brief`，摘要+每份文档一句话角色）、工程概览或单份文档/单节——给新对话一个入口 |
 
 详细规则见 `references/`。
 
@@ -78,7 +84,7 @@ $env:PYTHONIOENCODING='utf-8'
 若项目尚未初始化（缺少 `project_docs/` 或 `.projdoc.toml`），可先运行一键初始化：
 
 ```powershell
-python "<skill-dir>/tools/sync_project_docs.py" . --init
+python "<skill-dir>/tools/pipeline/sync_project_docs.py" . --init
 ```
 
 `--init` 会自动创建 `project_docs/`（若不存在），并基于启发式规则（产物/报告目录名、单目录 >100 文件、高占比数据文件且无源码）生成带注释建议的 `.projdoc.toml` 骨架。
@@ -94,11 +100,11 @@ python "<skill-dir>/tools/sync_project_docs.py" . --init
 
 ```powershell
 # 紧凑概览视图（适合首次大仓库快速判断排除项与校验分布）
-python "<skill-dir>/tools/sync_project_docs.py" . --dry-run --summary
+python "<skill-dir>/tools/pipeline/sync_project_docs.py" . --dry-run --summary
 # 完整 JSON（需要完整 worklist/scaffold 时；也可配合 --scaffold-dump <file.json> 导出）
-python "<skill-dir>/tools/sync_project_docs.py" . --dry-run --json
+python "<skill-dir>/tools/pipeline/sync_project_docs.py" . --dry-run --json
 # 预览计划变更的 unified diff 摘要
-python "<skill-dir>/tools/sync_project_docs.py" . --dry-run --diff --summary
+python "<skill-dir>/tools/pipeline/sync_project_docs.py" . --dry-run --diff --summary
 ```
 
 退出码：
@@ -166,17 +172,17 @@ scanner 使用直接普通文件 SHA-256；相同 size/mtime 的内容变化也�
 
 ### 2.2 选择 profile
 
-- **standard**：有实质源码、标准材料或有效子模块；概述 3–4 个实质句子，文件/子目录清单必须与磁盘一致。
-- **placeholder**：空目录或只有无实质内容的初始化文件；允许 1–2 句概述，不要求虚构符号、依赖或长篇系统角色。
+- **standard**：有实质源码、标准材料或有效子模块；概述 **8–10 个实质句子**（v4.5 起，低于 8 句判 advisory 失败），文件/子目录清单必须与磁盘一致，并包含 `## 数据与状态`、`## 性能与资源特征`、`## 变更与迁移注意` 三节（v4.5 新增；确无内容时写 `本节不适用：<≥6 字理由>`）。
+- **placeholder**：空目录或只有无实质内容的初始化文件；允许 1–2 句概述，不要求虚构符号、依赖或长篇系统角色，三节新内容也不要求。
 
-模板见 `references/templates.md`，校验规则见 `references/checklist.md`。
+概述要覆盖六个角度：定位、输入、核心处理、输出、边界、失败模式，并至少点名 4 个具体实体（文件、符号、配置键或上下游模块）。模板见 `references/templates.md`，校验规则见 `references/checklist.md`。
 
 ### 2.3 链接
 
 不得手工计算 `../`：
 
 ```powershell
-python "<skill-dir>/tools/compute_link.py" `
+python "<skill-dir>/tools/core/compute_link.py" `
   --project-docs project_docs `
   --from <当前文档相对路径> `
   --to <目标文档相对路径>
@@ -187,7 +193,7 @@ python "<skill-dir>/tools/compute_link.py" `
 ### 2.4 单文档校验
 
 ```powershell
-python "<skill-dir>/tools/validate_doc.py" `
+python "<skill-dir>/tools/validate/validate_doc.py" `
   <doc.md> --source-dir <source_dir> --strict --json
 ```
 
@@ -206,7 +212,7 @@ python "<skill-dir>/tools/validate_doc.py" `
 在 `--full` 模式下，**不论扫描器分类如何**，必须对全部已有文档运行内置的并行文件清单审计：
 
 ```powershell
-python "<skill-dir>/tools/validate_doc.py" --audit-inventory . --json
+python "<skill-dir>/tools/validate/validate_doc.py" --audit-inventory . --json
 ```
 
 审计覆盖全部活动 `project_docs/*.md`（自动排除 `_*`、`index.md`、`.quarantine/` 及 `.projdoc.toml` 排除目录）：
@@ -225,7 +231,7 @@ python "<skill-dir>/tools/validate_doc.py" --audit-inventory . --json
 更新正文后反复运行：
 
 ```powershell
-python "<skill-dir>/tools/sync_project_docs.py" . --dry-run --json
+python "<skill-dir>/tools/pipeline/sync_project_docs.py" . --dry-run --json
 ```
 
 必须同时满足：
@@ -242,7 +248,7 @@ python "<skill-dir>/tools/sync_project_docs.py" . --dry-run --json
 `link_check.py` 仅做只读链接校验：
 
 ```powershell
-python "<skill-dir>/tools/link_check.py" --project-docs project_docs --json
+python "<skill-dir>/tools/scan/link_check.py" --project-docs project_docs --json
 ```
 
 不得把它描述为 manifest 生成器。
@@ -293,7 +299,7 @@ python "<skill-dir>/tools/phase4_exit.py" . --recover --json
 所有闸门通过后：
 
 ```powershell
-python "<skill-dir>/tools/sync_project_docs.py" . --apply --json
+python "<skill-dir>/tools/pipeline/sync_project_docs.py" . --apply --json
 ```
 
 固定事务语义：
@@ -310,7 +316,7 @@ python "<skill-dir>/tools/sync_project_docs.py" . --apply --json
 若返回 `coordinator-recovery-required`，必须运行协调器自己的恢复入口：
 
 ```powershell
-python "<skill-dir>/tools/sync_project_docs.py" . --recover --json
+python "<skill-dir>/tools/pipeline/sync_project_docs.py" . --recover --json
 ```
 
 它与 `phase4_exit.py --recover` 是两个独立状态机：前者恢复普通 sync 发布，后者恢复 quarantine/restore。无 pending coordinator journal 时，`--recover` 是成功 no-op。
@@ -318,8 +324,8 @@ python "<skill-dir>/tools/sync_project_docs.py" . --recover --json
 manifest schema v2 包含 `generation_id`、producer、docs root、total、depth counts、last synced，以及每份文档的 path/depth/title/status/bytes/SHA-256/synced_at（及可选 `doc_contract_version`/`generator`）。v1 仅内存兼容；未知 schema 直接拒绝。跨版本升级时可用只读命令检查契约版本落后文档或原地迁移 manifest 元数据：
 
 ```powershell
-python "<skill-dir>/tools/sync_project_docs.py" . --upgrade-plan --json
-python "<skill-dir>/tools/sync_project_docs.py" . --migrate-manifest --json
+python "<skill-dir>/tools/pipeline/sync_project_docs.py" . --upgrade-plan --json
+python "<skill-dir>/tools/pipeline/sync_project_docs.py" . --migrate-manifest --json
 ```
 
 ## Phase 6：终验与幂等
@@ -327,7 +333,7 @@ python "<skill-dir>/tools/sync_project_docs.py" . --migrate-manifest --json
 发布后再次运行同一 dry-run：
 
 ```powershell
-python "<skill-dir>/tools/sync_project_docs.py" . --dry-run --json
+python "<skill-dir>/tools/pipeline/sync_project_docs.py" . --dry-run --json
 ```
 
 预期：
@@ -337,7 +343,7 @@ python "<skill-dir>/tools/sync_project_docs.py" . --dry-run --json
 - scan `commit_needed == false`；
 - 0 断链；
 - 无未解释的缺失、未注册、候选或 unknown 错误；
-- **`--full` 模式额外要求**：重新运行 `python "<skill-dir>/tools/validate_doc.py" --audit-inventory . --json`，确认全部活动文档与磁盘一致。
+- **`--full` 模式额外要求**：重新运行 `python "<skill-dir>/tools/validate/validate_doc.py" --audit-inventory . --json`，确认全部活动文档与磁盘一致。
 
 零变化运行不得刷新 `last_synced`、manifest、CLAUDE 或 scan state。
 

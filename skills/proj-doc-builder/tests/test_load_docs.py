@@ -14,7 +14,7 @@ import load_docs
 import project_docs_contract as contract
 
 SYNCED = "2026-07-30T12:00:00+00:00"
-LOAD_TOOL = Path(__file__).resolve().parents[1] / "tools" / "load_docs.py"
+LOAD_TOOL = Path(__file__).resolve().parents[1] / "tools" / "reader" / "load_docs.py"
 
 
 def _write_doc(docs_root: Path, relative: str, title: str, status: str = "✅") -> None:
@@ -246,3 +246,81 @@ def test_cli_json_is_single_document_and_signals_failures(tmp_path: Path) -> Non
     assert missing.returncode == load_docs.EXIT_STALE_OR_MISSING
     failure = json.loads(missing.stdout.decode("utf-8"))
     assert failure["errors"][0]["code"] == "target-not-registered"
+
+
+# ---------------------------------------------------------------------------
+# v4.5: brief mode — cheap orientation for a fresh conversation
+# ---------------------------------------------------------------------------
+def test_brief_returns_abstract_and_per_document_summaries(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+
+    result, exit_code = load_docs.execute(project, mode="brief")
+
+    assert exit_code == load_docs.EXIT_OK
+    assert result["mode"] == "brief"
+    assert result["verified"] is True
+    assert result["counts"] == {"documents": 3, "summarized": 3}
+    assert "用于验证加载器的行为" in result["abstract"]
+    assert [item["path"] for item in result["documents"]] == [
+        "index.md",
+        "pkg.md",
+        "pkg/sub.md",
+    ]
+    subsystem_paths = [item["path"] for item in result["subsystems"]]
+    assert subsystem_paths == ["index.md", "pkg.md", "pkg/sub.md"]
+    # Summaries carry the 概述 body, not the whole document.
+    assert "## 依赖关系" not in result["documents"][0]["summary"]
+    assert result["hints"]["drill_down"].startswith("--mode target")
+
+
+def test_brief_bounds_summary_length_per_document(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+
+    result, exit_code = load_docs.execute(
+        project, mode="brief", summary_chars=10, max_chars=0
+    )
+
+    assert exit_code == load_docs.EXIT_OK
+    for item in result["documents"]:
+        assert len(item["summary"]) <= 11  # 10 chars plus the ellipsis marker
+        assert item["summary"].endswith("…")
+
+
+def test_brief_reports_budget_omissions(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+
+    result, exit_code = load_docs.execute(
+        project, mode="brief", summary_chars=200, max_chars=120
+    )
+
+    assert exit_code == load_docs.EXIT_OK
+    assert result["counts"]["summarized"] < result["counts"]["documents"]
+    assert result["omitted"]["reason"].startswith("max_chars=")
+
+
+def test_brief_refuses_a_stale_manifest(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    docs = project / "project_docs"
+    (docs / "pkg.md").write_text("# pkg\n\n## 概述\n\n改过但未同步。\n", encoding="utf-8")
+
+    result, exit_code = load_docs.execute(project, mode="brief")
+
+    assert exit_code == load_docs.EXIT_STALE_OR_MISSING
+    assert result["ok"] is False
+    assert result["errors"][0]["code"] == "manifest-stale"
+
+
+def test_brief_cli_emits_text_orientation(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+
+    completed = subprocess.run(
+        [sys.executable, "-X", "utf8", str(LOAD_TOOL), str(project), "--mode", "brief"],
+        capture_output=True,
+        timeout=120,
+    )
+
+    assert completed.returncode == load_docs.EXIT_OK
+    text = completed.stdout.decode("utf-8")
+    assert "工程速览" in text
+    assert "## 顶层子系统" in text
+    assert "深入:" in text

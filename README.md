@@ -14,12 +14,12 @@ one command to load it.
 SKILL="$(pwd)/skills/proj-doc-builder"
 
 # Sync: build/refresh the documentation index (preview first, then publish)
-python "$SKILL/tools/sync_project_docs.py" . --dry-run --json
-python "$SKILL/tools/sync_project_docs.py" . --apply --json
+python "$SKILL/tools/pipeline/sync_project_docs.py" . --dry-run --json
+python "$SKILL/tools/pipeline/sync_project_docs.py" . --apply --json
 
 # Load: give a fresh conversation an entry point (overview → one document)
-python "$SKILL/tools/load_docs.py" . --json
-python "$SKILL/tools/load_docs.py" . --mode target --target src/core --json
+python "$SKILL/tools/reader/load_docs.py" . --json
+python "$SKILL/tools/reader/load_docs.py" . --mode target --target src/core --json
 ```
 
 What it does:
@@ -96,7 +96,7 @@ the host reports, so both layouts work unchanged.
 ```bash
 git clone <this-repo> proj-doc-builder
 SKILL="$(pwd)/proj-doc-builder/skills/proj-doc-builder"
-python "$SKILL/tools/sync_project_docs.py" /path/to/your/project --dry-run --json
+python "$SKILL/tools/pipeline/sync_project_docs.py" /path/to/your/project --dry-run --json
 ```
 
 **Python 3.12+, zero third-party runtime dependencies** (standard library only).
@@ -109,14 +109,31 @@ Prerequisites: your project root needs a `project_docs/` directory and a `CLAUDE
 ## Repository layout
 
 ```text
-proj-doc-builder/
+proj-doc-builder/                       # DSH bundle + plain-CLI repo
 ├── package.json                        # name / dsh.bundle.patch / engines
 ├── cordis.patch.yml                    # mounts the bundled skill provider
 ├── index.js                            # reads SKILL.md, registers the skill
 ├── index.json                          # plugin market index (format 1)
-├── icon.svg / locale/                  # bundle display metadata
-├── skills/proj-doc-builder/            # SKILL.md + tools/ + references/ + tests/
+├── icon.svg                            # bundle icon source
+├── assets/icon-180.png                 # rendered bundle icon
+├── locale/{en,zh}.json                 # bundle display metadata
+├── requirements-dev.txt                # pytest only — runtime is stdlib
+├── skills/proj-doc-builder/            # the skill itself
+│   ├── SKILL.md                        # entry contract: phases, safety rules, CLI
+│   ├── references/                     # templates, checklist, linking, Phase 4 ...
+│   ├── tests/                          # 414 pytest cases + conftest.py
+│   └── tools/
+│       ├── _paths.py                   # sys.path bootstrap for subpackages
+│       ├── core/                       # contract, config, link math, CLAUDE index
+│       ├── scan/                       # directory scan, link check, markers
+│       ├── validate/                   # validate_doc.py (12 checks)
+│       ├── pipeline/                   # sync coordinator + scaffold generator
+│       ├── reader/                     # load_docs.py (brief / overview / target)
+│       ├── phase4/                     # Phase 4 auditor subpackage
+│       └── phase4_exit.py              # Phase 4 CLI entry
 ├── scripts/check-bundle.mjs            # offline bundle checks (CI)
+├── scripts/release.mjs                 # version bump + index repin
+├── test/index.test.mjs                 # bundle-level node tests
 └── .github/workflows/ci.yml
 ```
 
@@ -127,7 +144,7 @@ proj-doc-builder/
 | # | Problem | What this repo gives you |
 |---|---|---|
 | **1** | You want to map an unfamiliar codebase quickly, and keep a baseline for "what changed since" | **Outline**: `project_docs/**/*.md`, one document per source directory. **Baseline**: `_scan_state.json` (per-file SHA-256 + directory fingerprints) plus the manifest's `generation_id` (content-only hash). Together they make the next sync **incremental** instead of a full rewrite. |
-| **2** | You want a new AI conversation to load the project shape instead of re-reading source from scratch | **The loader ships in this repo**: `tools/load_docs.py` first verifies the manifest against the documents (per-file hashes + complete-set check), then serves either an **overview** (tree + metadata + section names) or a **single document / single section**. Writer and reader import the same contract, so the rules cannot drift apart. |
+| **2** | You want a new AI conversation to load the project shape instead of re-reading source from scratch | **The loader ships in this repo**: `tools/reader/load_docs.py` first verifies the manifest against the documents (per-file hashes + complete-set check), then serves a **brief** orientation (project abstract + one-line role per document, bounded by `--max-chars`), an **overview** (tree + metadata + section names), or a **single document / single section**. Writer and reader import the same contract, so the rules cannot drift apart. |
 
 Why not just "have a model write a pile of `.md` files"? Because **the producer and the verifier must
 be separate actors** — otherwise "the model says it's in sync" can never be falsified.
@@ -190,15 +207,16 @@ Exit codes: `0` all gates passed / `1` a gate failed (including "a transaction n
 ```bash
 # Overview: tree + per-document title/status/bytes/section names
 # (defaults: 80 documents, 6 section names each)
-python tools/load_docs.py . --json
-python tools/load_docs.py . --limit 0 --sections 0 --json   # every document, metadata only
+python tools/reader/load_docs.py . --json
+python tools/reader/load_docs.py . --mode brief --json                     # fast orientation: abstract + one-line per doc
+python tools/reader/load_docs.py . --limit 0 --sections 0 --json   # every document, metadata only
 
 # Target: a source directory, a document path, or a project-relative path
-python tools/load_docs.py . --mode target --target src/core --json
-python tools/load_docs.py . --mode target --target project_docs/src/core.md --json
+python tools/reader/load_docs.py . --mode target --target src/core --json
+python tools/reader/load_docs.py . --mode target --target project_docs/src/core.md --json
 
 # One section only
-python tools/load_docs.py . --mode target --target src/core --section Dependencies --json
+python tools/reader/load_docs.py . --mode target --target src/core --section Dependencies --json
 ```
 
 **Verify, then serve.** If the manifest disagrees with the documents (edited files, or an

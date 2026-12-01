@@ -13,12 +13,12 @@
 SKILL="$(pwd)/skills/proj-doc-builder"
 
 # 同步：生成/更新文档索引（先看，不写盘 → 确认后发布）
-python "$SKILL/tools/sync_project_docs.py" . --dry-run --json
-python "$SKILL/tools/sync_project_docs.py" . --apply --json
+python "$SKILL/tools/pipeline/sync_project_docs.py" . --dry-run --json
+python "$SKILL/tools/pipeline/sync_project_docs.py" . --apply --json
 
 # 加载：给新对话一个入口（概览 → 定位到某一份）
-python "$SKILL/tools/load_docs.py" . --json
-python "$SKILL/tools/load_docs.py" . --mode target --target src/core --json
+python "$SKILL/tools/reader/load_docs.py" . --json
+python "$SKILL/tools/reader/load_docs.py" . --mode target --target src/core --json
 ```
 
 它做的三件事：
@@ -89,7 +89,7 @@ bundle 挂载一个 bundled 技能提供方（rank 600）：技能在 profile �
 ```bash
 git clone <this-repo> proj-doc-builder
 SKILL="$(pwd)/proj-doc-builder/skills/proj-doc-builder"
-python "$SKILL/tools/sync_project_docs.py" /path/to/your/project --dry-run --json
+python "$SKILL/tools/pipeline/sync_project_docs.py" /path/to/your/project --dry-run --json
 ```
 
 **Python 3.12+，运行时零第三方依赖**（仅标准库）。测试需要 `pytest`（见 `requirements-dev.txt`）。
@@ -101,14 +101,31 @@ python "$SKILL/tools/sync_project_docs.py" /path/to/your/project --dry-run --jso
 ## 仓库布局
 
 ```text
-proj-doc-builder/
-├── package.json                        # name / dsh.bundle.patch / engines
+proj-doc-builder/                       # DSH bundle + 纯 CLI 仓库
+├── package.json                        # 名称 / dsh.bundle.patch / engines
 ├── cordis.patch.yml                    # 挂载 bundled 技能提供方
 ├── index.js                            # 读取 SKILL.md 并注册技能
 ├── index.json                          # 插件市场索引（format 1）
-├── icon.svg / locale/                  # bundle 展示元数据
-├── skills/proj-doc-builder/            # SKILL.md + tools/ + references/ + tests/
+├── icon.svg                            # bundle 图标源文件
+├── assets/icon-180.png                 # 渲染后的 bundle 图标
+├── locale/{en,zh}.json                 # bundle 展示元数据
+├── requirements-dev.txt                # 仅 pytest — 运行时只用标准库
+├── skills/proj-doc-builder/            # 技能本体
+│   ├── SKILL.md                        # 入口契约：阶段、安全规则、CLI
+│   ├── references/                     # 模板、审计表、链接、Phase 4 等
+│   ├── tests/                          # 414 条 pytest 用例 + conftest.py
+│   └── tools/
+│       ├── _paths.py                   # 子包 sys.path 引导
+│       ├── core/                       # 契约、配置、链接计算、CLAUDE 索引
+│       ├── scan/                       # 目录扫描、链接检查、标记归一
+│       ├── validate/                   # validate_doc.py（12 项检查）
+│       ├── pipeline/                   # 同步协调器 + 脚手架生成器
+│       ├── reader/                     # load_docs.py（brief / overview / target）
+│       ├── phase4/                     # Phase 4 审计子包
+│       └── phase4_exit.py              # Phase 4 CLI 入口
 ├── scripts/check-bundle.mjs            # 离线 bundle 自检（CI）
+├── scripts/release.mjs                 # 版本号对齐 + 索引重钉
+├── test/index.test.mjs                 # bundle 层 node 测试
 └── .github/workflows/ci.yml
 ```
 
@@ -119,7 +136,7 @@ proj-doc-builder/
 | # | 问题 | 本仓给出的答案 |
 |---|---|---|
 | **1** | 想快速梳理一个陌生工程，并留下"后续改了什么"的跟踪基线 | **大纲**：`project_docs/**/*.md`，每个源码目录一份。**基线**：`_scan_state.json`（逐文件 SHA-256 + 目录 fingerprint）与 `_manifest.json` 的 `generation_id`（只哈希内容）。两者合起来让下一次同步**只处理真正变化的目录**，而不是全量重写。 |
-| **2** | 想让新开的 AI 对话快速加载工程概况，而不是每次从零读源码 | **加载器就在本仓**：`tools/load_docs.py` 先校验 manifest 与文档完全一致（逐份 hash + 集合完整），再输出**概览**（目录树 + 元数据 + 小节名）或**单份文档 / 单节**。写侧与读侧共用同一契约，不会各写一套解析而漂移。 |
+| **2** | 想让新开的 AI 对话快速加载工程概况，而不是每次从零读源码 | **加载器就在本仓**：`tools/reader/load_docs.py` 先校验 manifest 与文档完全一致（逐份 hash + 集合完整），再输出**速览**（工程摘要 + 每份文档一句话角色，受 `--max-chars` 约束）、**概览**（目录树 + 元数据 + 小节名）或**单份文档 / 单节**。写侧与读侧共用同一契约，不会各写一套解析而漂移。 |
 
 为什么不是"让模型写一堆 md"：**生成者和校验者必须是两个执行体**，否则"模型说已同步"永远无法被证伪。
 
@@ -177,15 +194,16 @@ proj-doc-builder/
 
 ```bash
 # 概览：树 + 每份文档的 title/status/字节数/小节名（默认 80 份、每份 6 个小节名）
-python "$SKILL/tools/load_docs.py" . --json
-python "$SKILL/tools/load_docs.py" . --limit 0 --sections 0 --json   # 全部文档、只要元数据
+python "$SKILL/tools/reader/load_docs.py" . --json
+python "$SKILL/tools/reader/load_docs.py" . --mode brief --json            # 速览：摘要 + 每份文档一句话
+python "$SKILL/tools/reader/load_docs.py" . --limit 0 --sections 0 --json   # 全部文档、只要元数据
 
 # 定位：源码目录 / 文档路径 / 工程相对路径都可以
-python "$SKILL/tools/load_docs.py" . --mode target --target src/core --json
-python "$SKILL/tools/load_docs.py" . --mode target --target project_docs/src/core.md --json
+python "$SKILL/tools/reader/load_docs.py" . --mode target --target src/core --json
+python "$SKILL/tools/reader/load_docs.py" . --mode target --target project_docs/src/core.md --json
 
 # 只要某一节
-python "$SKILL/tools/load_docs.py" . --mode target --target src/core --section 依赖关系 --json
+python "$SKILL/tools/reader/load_docs.py" . --mode target --target src/core --section 依赖关系 --json
 ```
 
 **先校验再加载**：manifest 与磁盘文档不一致（被改过、或多出未注册文档）时退出 `1` 并报 `manifest-stale`，绝不在陈旧索引上服务。

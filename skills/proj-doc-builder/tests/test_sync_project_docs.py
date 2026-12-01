@@ -24,7 +24,7 @@ SYNCED = "2026-07-30T00:00:00+00:00"
 LOAD_TOOL = (
     Path(__file__).resolve().parents[2] / "load-project" / "tools" / "load_project.py"
 )
-SYNC_TOOL = Path(__file__).resolve().parents[1] / "tools" / "sync_project_docs.py"
+SYNC_TOOL = Path(__file__).resolve().parents[1] / "tools" / "pipeline" / "sync_project_docs.py"
 
 
 def _write(path: Path, content: str) -> None:
@@ -223,11 +223,11 @@ def test_cli_dry_run_without_bytecode_env_writes_no_project_paths_or_cache(
     root, _ = _project(tmp_path / "target")
     copied_tools = tmp_path / "standalone-skill" / "tools"
     shutil.copytree(
-        SYNC_TOOL.parent,
+        SYNC_TOOL.parents[1],
         copied_tools,
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
     )
-    copied_cli = copied_tools / SYNC_TOOL.name
+    copied_cli = copied_tools / SYNC_TOOL.parent.name / SYNC_TOOL.name
     before_paths = _tree_paths(root)
     environment = dict(os.environ)
     environment.pop("PYTHONDONTWRITEBYTECODE", None)

@@ -11,9 +11,14 @@ import pytest
 import validate_doc as validator
 
 STANDARD_OVERVIEW = (
-    "本目录属于测试子系统中的算法模块。"
-    "它接收上游协议层输入并调用核心实现完成确定性处理。"
-    "结果输出给下游测试组件，且与相邻适配器目录协作。"
+    "本目录属于测试子系统中的算法模块，定位为接收协议向量并产出验证结论的执行单元。"
+    "它从上游协议层 `proto` 接收结构化测试向量与配置参数。"
+    "核心处理由 `PublicApi` 与 `run_case` 协作完成确定性计算。"
+    "处理结果以 `Result` 结构交付给下游验证组件 `verifier`。"
+    "本目录不负责测试调度与报告生成，仅承担单用例的执行。"
+    "失败路径通过 `DEFAULT_MODE` 切换降级，并在异常时回滚中间产物。"
+    "与同级 `adapter` 目录共享测试上下文总线但无写竞争。"
+    "文件清单含 `__init__.py` 与 `core.py` 两个直接文件。"
 )
 STANDARD_ROLE = (
     "本目录位于测试子系统的数据层，作为算法模块接收上游协议栈传入的测试向量。"
@@ -66,6 +71,21 @@ def _standard_document(*, overview: str = STANDARD_OVERVIEW) -> str:
 ## 系统角色
 
 {STANDARD_ROLE}
+
+## 数据与状态
+
+本目录读取 `core.py` 中的 `DEFAULT_MODE` 常量作为运行期开关，不写入持久化文件。
+跨进程状态由上层 `project_docs` 契约管理，本目录不持有独立锁或 journal。
+
+## 性能与资源特征
+
+符号提取对 `core.py` 做单次 AST 解析，复杂度与文件数线性相关，当前量级为 O(2)。
+无并发 worker 常驻，单次校验内存占用与文档字数成正比。
+
+## 变更与迁移注意
+
+本文档遵循 doc_contract_version=4.2，接口 `PublicApi.run_case` 自 v4.1 起保持签名不变。
+契约升级时通过 `--upgrade-plan` 报告差异，再以 `--migrate-manifest` 迁移。
 
 ## 状态
 
@@ -132,7 +152,7 @@ def test_standard_profile_passes_exact_inventory_links_and_content(
     assert result["ok"] is True
     assert result["failed"] == 0
     assert result["critical_failed"] == 0
-    assert len(result["checks"]) == 9
+    assert len(result["checks"]) == 12
     assert _check(result, 1)["result"] == "PASS"
     assert _check(result, 4)["result"] == "PASS"
     assert _check(result, 9)["result"] == "PASS"
@@ -143,12 +163,13 @@ def test_standard_profile_passes_exact_inventory_links_and_content(
     [
         ("本目录属于测试模块。它向下游输出结果。", 2),
         (
-            "本目录属于测试模块。它接收输入。它执行处理。它输出结果。它记录状态。",
-            5,
+            "本目录属于测试模块。它接收输入。它执行处理。它输出结果。它记录状态。"
+            "它读取配置。它校验参数。",
+            7,
         ),
     ],
 )
-def test_standard_overview_requires_three_to_four_sentences(
+def test_standard_overview_requires_at_least_eight_sentences(
     tmp_path: Path,
     overview: str,
     sentence_count: int,
@@ -341,9 +362,14 @@ def test_validate_index_doc_against_root(tmp_path: Path) -> None:
 
 ## 概述
 
-系统提供统一端到端量化分析与自动交易能力。
-微内核分层架构解耦数据采集、因子计算与执行撮合。
-通过统一事件总线调度全链路生命周期并交付研报。
+系统提供统一端到端量化分析与自动交易能力，定位为顶层总控与架构拓扑中枢。
+微内核分层架构解耦数据采集、因子计算与执行撮合，由 `main` 入口统一调度。
+上游从数据中台接收行情快照与配置参数，经事件总线分发到研判与执行子系统。
+核心处理由 `微内核` 与 `动态研判` 协作完成策略生成与风控校验。
+交付产物为交易指令与研报，向 `交易执行` 子系统输出。
+本目录不承担单用例测试与日志归档，仅做顶层编排。
+失败路径通过事件总线回滚未完成事务并降级为只读研报模式。
+顶层直接文件 `main.py` 与子目录 `src/` 共同构成运行入口。
 
 ## 文件清单
 
@@ -372,6 +398,21 @@ def test_validate_index_doc_against_root(tmp_path: Path) -> None:
 ## 系统角色
 
 本模块作为系统的顶层总控与架构拓扑中枢，统一调用底层微内核、数据中台、动态研判与交易执行交付子系统，为下游提供统一服务接口。
+
+## 数据与状态
+
+顶层目录不直接持有持久化数据，运行期状态由事件总线在内存中流转。
+跨进程协调通过 `project_docs` 契约定义的路径约定，无独立锁。
+
+## 性能与资源特征
+
+单次启动按子目录线性分发任务，开销与子目录数成正比（当前量级 O(2)）。
+无并发 worker 常驻，顶层编排延迟主要来自下游子系统的处理时长。
+
+## 变更与迁移注意
+
+本文档遵循 doc_contract_version=4.2，`main` 入口签名自首版保持不变。
+契约升级时通过 `--upgrade-plan` 报告差异，再以 `--migrate-manifest` 迁移。
 
 ## 状态
 
@@ -470,10 +511,10 @@ def test_missing_and_invalid_utf8_documents_return_complete_stable_results(
     }
     assert set(missing_result) == expected_keys
     assert set(bad_result) == expected_keys
-    assert len(missing_result["checks"]) == 9
-    assert len(bad_result["checks"]) == 9
-    assert missing_result["na"] == 9
-    assert bad_result["na"] == 9
+    assert len(missing_result["checks"]) == 12
+    assert len(bad_result["checks"]) == 12
+    assert missing_result["na"] == 12
+    assert bad_result["na"] == 12
     assert missing_result["error_code"] == "document-not-found"
     assert bad_result["error_code"] == "invalid-utf8"
     assert missing_result["qualified"] is False

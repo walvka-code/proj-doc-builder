@@ -52,7 +52,7 @@ await check("package files exist", async () => {
     await stat(join(PKG_DIR, rel));
   }
   const skillDir = join(PKG_DIR, "skills", "proj-doc-builder");
-  for (const rel of ["SKILL.md", "tools/sync_project_docs.py", "tools/load_docs.py", "references/templates.md", "tests/conftest.py"]) {
+  for (const rel of ["SKILL.md", "tools/pipeline/sync_project_docs.py", "tools/reader/load_docs.py", "tools/_paths.py", "references/templates.md", "tests/conftest.py"]) {
     await stat(join(skillDir, rel));
   }
 });

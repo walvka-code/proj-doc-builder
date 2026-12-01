@@ -33,7 +33,7 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import unquote
 
 MANIFEST_SCHEMA_VERSION = 2
-DOC_CONTRACT_VERSION = "4.1"
+DOC_CONTRACT_VERSION = "4.2"
 DEFAULT_PRODUCER_NAME = "proj-doc-builder"
 DEFAULT_PRODUCER_VERSION = "4.4"
 MANIFEST_FILENAME = "_manifest.json"
