@@ -760,10 +760,25 @@ def _validate_documents(
     project_config: proj_doc_config.ProjectDocConfig | None = None,
     previous_state: Mapping[str, Any] | None = None,
     subset: set[str] | None = None,
+    force_full: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     all_entries = [dict(entry) for entry in manifest["files"]]
     by_folded_path = {entry["path"].casefold(): entry for entry in all_entries}
     strict_paths = _strict_document_paths(scan_candidate, previous_state=previous_state)
+    # ``--full`` on a project with a committed v2 baseline is the documented
+    # final gate ("发布前的终审档位").  Without this rule the ``force_full``
+    # branch clears ``comparison_previous`` so ``strict_paths`` is empty and
+    # nothing blocks — the strictest advertised mode was silently the weakest.
+    # Only *critical* check failures block under full scope; advisory richness
+    # checks (10/11/12, overview length) remain advisory for untouched docs so
+    # an in-progress migration is not deadlocked by the final gate.
+    strict_all_critical = bool(
+        force_full
+        and isinstance(previous_state, Mapping)
+        and previous_state.get("schema_version")
+        == scan_dirs.SCAN_STATE_SCHEMA_VERSION
+        and not _scanner_version_changed(previous_state)
+    )
     blocking: list[dict[str, Any]] = []
     audit_failures: list[dict[str, Any]] = []
     known_issues: list[dict[str, Any]] = []
@@ -855,6 +870,10 @@ def _validate_documents(
                     by_check[cid] += 1
             audit_failures.append(summary)
             if relative.casefold() in strict_paths:
+                summary["strict_scope"] = "changed"
+                blocking.append(summary)
+            elif strict_all_critical and summary.get("critical_failed"):
+                summary["strict_scope"] = "full-critical"
                 blocking.append(summary)
 
     audit_failures.sort(key=lambda item: item["path"])
@@ -863,8 +882,9 @@ def _validate_documents(
     advisories_list.sort(key=lambda item: item["path"])
     skipped_missing_source.sort()
     report = {
-        "strict_mode_enabled": bool(strict_paths),
+        "strict_mode_enabled": bool(strict_paths) or strict_all_critical,
         "strict_paths": sorted(strict_paths),
+        "strict_all_critical": strict_all_critical,
         "checked": len(entries) - len(skipped_missing_source),
         "by_check": by_check,
         "audit_failure_count": len(audit_failures),
@@ -890,7 +910,11 @@ def _validate_documents(
     errors = [
         {
             "code": "changed-document-validation-failed",
-            "message": f"{item['path']} failed strict changed-document validation",
+            "message": (
+                f"{item['path']} failed strict full-scope critical validation"
+                if item.get("strict_scope") == "full-critical"
+                else f"{item['path']} failed strict changed-document validation"
+            ),
         }
         for item in blocking
     ]
@@ -3226,6 +3250,7 @@ def _prepare(
         project_config=project_config,
         previous_state=previous_state,
         subset=validation_subset,
+        force_full=force_full,
     )
     broken_count, broken, inbound_links, invalid_links = (
         link_check.check_links_with_graph(stage_docs)
@@ -3663,10 +3688,19 @@ def _change_attribution(
 
 def _report(prepared: PreparedSync, *, apply: bool) -> dict[str, Any]:
     scan = prepared.scan_candidate
-    baseline = scan.get("baseline", {})
-    first_run = not (
-        isinstance(baseline, Mapping) and baseline.get("schema_version") == 2
+    # ``first_run`` describes whether a committed v2 baseline is available to
+    # drive incremental/strict gating.  Under ``--full`` the candidate's
+    # ``baseline.schema_version`` is deliberately cleared (because the baseline
+    # is ignored), so deriving first_run from it would falsely report "首轮" on
+    # every ``--full`` run of an established project.  Use the real previous
+    # state instead.
+    previous = prepared.previous_scan_state
+    established_baseline = (
+        isinstance(previous, Mapping)
+        and previous.get("schema_version") == scan_dirs.SCAN_STATE_SCHEMA_VERSION
+        and not _scanner_version_changed(previous)
     )
+    first_run = not established_baseline
     scanner_changed = _scanner_version_changed(prepared.previous_scan_state)
     previous_scanner_version = (
         prepared.previous_scan_state.get("scanner_version")
@@ -3772,6 +3806,12 @@ def _report(prepared: PreparedSync, *, apply: bool) -> dict[str, Any]:
         )
         report["scan"]["changes_note"] = changes_note
         report["changes_note"] = changes_note
+        if prepared.validation.get("strict_all_critical"):
+            report["scan"]["full_scope_note"] = (
+                "已提交基线存在：--full 对全部文档启用 critical 严格阻断"
+                "（advisory 检查 10/11/12 与概述句数仍只告警）。"
+            )
+            report["full_scope_note"] = report["scan"]["full_scope_note"]
     return report
 
 
@@ -5176,6 +5216,8 @@ def _compact_json_report(result: Mapping[str, Any]) -> dict[str, Any]:
         compact["first_run_notice"] = result["first_run_notice"]
     if "changes_note" in result:
         compact["changes_note"] = result["changes_note"]
+    if "full_scope_note" in result:
+        compact["full_scope_note"] = result["full_scope_note"]
     if "diff" in result:
         compact["diff"] = result["diff"]
     if "scaffold_dump" in result:
@@ -5204,6 +5246,8 @@ def _emit(
         print(f"提示: {result['first_run_notice']}")
     if result.get("changes_note"):
         print(f"说明: {result['changes_note']}")
+    if result.get("full_scope_note"):
+        print(f"说明: {result['full_scope_note']}")
     if mode_label == "init":
         print(
             f"project_docs: {'已创建' if result.get('project_docs_created') else '已存在'} "

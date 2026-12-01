@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "description": "Traceability registry: every guarantee stated in SKILL.md must (a) still appear verbatim in the named doc file and (b) be pinned by a named test function. CI fails if an anchor is edited without updating this file, or if the pinning test is renamed/removed. Add a new claim whenever SKILL.md gains a hard guarantee.",
+  "claims": [
+    {
+      "id": "dry-run-default",
+      "doc": "SKILL.md",
+      "anchor": "默认先 dry-run；只有所有闸门通过后才运行 coordinator `--apply`。",
+      "test_module": "test_sync_project_docs.py",
+      "test_function": "test_dry_run_passes_all_gates_without_writing"
+    },
+    {
+      "id": "zero-change-apply-is-noop",
+      "doc": "SKILL.md",
+      "anchor": "零变化运行不得刷新 `last_synced`、manifest、CLAUDE 或 scan state。",
+      "test_module": "test_sync_project_docs.py",
+      "test_function": "test_apply_publishes_v2_state_and_second_run_is_noop"
+    },
+    {
+      "id": "pending-journal-blocks-until-recover",
+      "doc": "SKILL.md",
+      "anchor": "pending Phase 4 journal 必须先通过显式 `--recover` 处理",
+      "test_module": "test_phase4_exit.py",
+      "test_function": "test_recover_is_blocked_by_every_coordinator_pending_form"
+    },
+    {
+      "id": "phase4-report-only",
+      "doc": "SKILL.md",
+      "anchor": "Phase 4 默认只报告。不得自动删除文档",
+      "test_module": "test_phase4_exit.py",
+      "test_function": "test_recover_without_journal_is_successful_noop"
+    },
+    {
+      "id": "no-symlink-follow",
+      "doc": "SKILL.md",
+      "anchor": "不跟随 symlink、junction 或 reparse point；路径身份不能证明时 fail closed。",
+      "test_module": "test_link_tools.py",
+      "test_function": "test_link_check_rejects_symlink_escape"
+    },
+    {
+      "id": "strict-utf8",
+      "doc": "SKILL.md",
+      "anchor": "所有文本严格 UTF-8；Python 文件首行必须是 `# -*- coding: utf-8 -*-`。",
+      "test_module": "test_project_docs_contract.py",
+      "test_function": "test_build_manifest_rejects_non_utf8_document"
+    },
+    {
+      "id": "manifest-path-rules",
+      "doc": "SKILL.md",
+      "anchor": "manifest path 仅允许相对 POSIX 小写 `.md` 路径",
+      "test_module": "test_project_docs_contract.py",
+      "test_function": "test_invalid_manifest_paths"
+    },
+    {
+      "id": "init-creates-claude-skeleton",
+      "doc": "SKILL.md",
+      "anchor": "并生成根 `CLAUDE.md` 六大区块骨架（仅当文件不存在；已有文件原样保留）。",
+      "test_module": "test_v41_upgrades.py",
+      "test_function": "test_init_project_creates_the_six_marker_claude_md"
+    },
+    {
+      "id": "full-is-final-gate",
+      "doc": "SKILL.md",
+      "anchor": "`--full` 强制校验全部文档（`scope = \"all-documents\"`），并要求全量文件清单审计，是发布前的终审档位。",
+      "test_module": "test_v45_upgrades.py",
+      "test_function": "test_full_blocks_critical_failure_on_unchanged_document"
+    },
+    {
+      "id": "loader-verifies-before-serving",
+      "doc": "SKILL.md",
+      "anchor": "加载器（只读）：先校验 manifest 与文档完全一致，再输出工程速览",
+      "test_module": "test_load_docs.py",
+      "test_function": "test_brief_refuses_a_stale_manifest"
+    }
+  ]
+}

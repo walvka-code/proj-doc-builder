@@ -35,7 +35,7 @@ from urllib.parse import unquote
 MANIFEST_SCHEMA_VERSION = 2
 DOC_CONTRACT_VERSION = "4.2"
 DEFAULT_PRODUCER_NAME = "proj-doc-builder"
-DEFAULT_PRODUCER_VERSION = "4.5.1"
+DEFAULT_PRODUCER_VERSION = "4.5.2"
 MANIFEST_FILENAME = "_manifest.json"
 QUARANTINE_DIRNAME = ".quarantine"
 COORDINATOR_JOURNAL_SUFFIX = ".publish-transaction.json"
@@ -995,6 +995,24 @@ def _atomic_write_bytes(path: PathLike, payload: bytes) -> Path:
             file_obj.write(payload)
             file_obj.flush()
             os.fsync(file_obj.fileno())
+            # Preserve the destination's permission bits when replacing an existing
+            # file so that a shared repository keeps 0644 docs readable by other
+            # users; for brand-new files, apply umask-correct 0666 (mkstemp alone
+            # yields 0600, which silently makes docs owner-only on POSIX).
+            target_mode: int | None = None
+            try:
+                target_mode = os.stat(destination).st_mode & 0o777
+            except FileNotFoundError:
+                current_umask = os.umask(0)
+                os.umask(current_umask)
+                target_mode = 0o666 & ~current_umask
+            except OSError:
+                target_mode = None
+            if target_mode is not None:
+                try:
+                    os.chmod(temporary, target_mode)
+                except OSError:
+                    pass
         os.replace(temporary, destination)
         replaced = True
         _fsync_parent_directory(parent)

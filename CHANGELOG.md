@@ -4,6 +4,73 @@ All notable changes to this project are recorded here. The skill version
 (`SKILL.md` frontmatter), the manifest producer version and the package version
 move together.
 
+## 4.5.2 — 2026-12-01
+
+Closure for the review loop's failure mode: "I read the code again and found
+nothing new" only proves the *same* blind spots did not surface a new defect.
+This release makes the loop's oracles mechanical instead of authorial.
+
+### Fixed
+
+- **`--full` did not block anything.** It cleared `comparison_previous`, so
+  `_strict_document_paths()` returned an empty set and the documented
+  "发布前的终审档位" validated every document purely advisorily. With a committed
+  v2 baseline present, `--full` now blocks any critical check failure on any
+  document (`strict_scope = "full-critical"`); advisory richness checks
+  (10/11/12, overview length) stay advisory so an in-progress migration is not
+  deadlocked. `expected_failures` whitelists are still honoured under `--full`.
+- **`--full` reported a false "本轮为首轮同步".** `first_run` was derived from
+  the candidate baseline, which `--full` deliberately clears, so every `--full`
+  run of an established project told the user to "use `--full`" while already
+  using it. It is now derived from the real committed scan state.
+- **Relocated-project error named no remedy.** A clone/move/rename failed with
+  a bare "belongs to a different project root". The message now states the two
+  fixes: `--full --apply` to rebind, or delete `project_docs/_scan_state.json`
+  and re-run as first-run.
+- **Atomic write destroyed POSIX file permissions.** `tempfile.mkstemp` creates
+  the temp file mode 0600; `os.replace` then atomically swapped it onto a 0644
+  destination without restoring the mode, so every sync silently changed
+  docs/manifest/CLAUDE.md to 0600 — unreadable by other users in a shared repo
+  and 403 on web-served `project_docs/`. The destination's mode is now restored
+  on the temp file before the replace (new files use `0o666 & ~umask`). Windows
+  is unaffected (chmod there only toggles the read-only bit).
+
+### Added
+
+- **README test-count consistency gate.** `scripts/sync-test-counts.mjs`
+  derives the count from `pytest --collect-only` and fails CI on drift
+  (`npm run check:counts`). The "Windows: X passed / Y skipped" split is checked
+  for arithmetic (`X + Y == total`) rather than re-derived, since it is
+  platform-specific. The count drifted on every test-file addition and was
+  fixed by hand three times; it is now a machine gate.
+- **Claims traceability registry.** `tests/claims.json` +
+  `tests/test_claims_registry.py` pin every hard guarantee in `SKILL.md` to a
+  named, live test function. Editing the documented sentence without updating
+  the registry fails CI; renaming the pinning test without updating the
+  registry fails CI. This is the structural answer to "doc says X, code does
+  not-X" defects (the loop found four: `--full`, `--init`, phase4 facade,
+  contract version).
+- **End-to-end fresh-project happy-path test.**
+  `tests/test_e2e_fresh_project.py` runs the documented
+  `init → scaffold-dump → gen → apply → load --mode brief` chain through real
+  CLI subprocesses on a throwaway tree, asserts a non-zero manifest and a
+  loadable brief, a zero-change re-apply writes nothing, and `--full` blocks a
+  critical failure on an unchanged doc. The `--init` and "文档: 0" defects
+  survived 400+ focused unit tests because no test ran the documented happy
+  path from scratch.
+
+### Changed
+
+- Suite size is now **469 cases** (Windows: 461 passed / 8 skipped). On Linux
+  the six Windows-handle-semantics tests flip to skipped and the two POSIX
+  file-permission tests run instead; the total stays 469.
+
+### Compatibility
+
+No format change: `doc_contract_version` stays `4.2`, `GENERATOR_VERSION` stays
+`4.5`, `MANIFEST_SCHEMA_VERSION` stays `2`. A project synced under 4.5.0/4.5.1
+needs no migration.
+
 ## 4.5.1 — 2026-12-01
 
 Review-driven fixes to defects that shipped in 4.5.0. No format change: the manifest

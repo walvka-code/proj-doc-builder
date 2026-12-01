@@ -2044,7 +2044,11 @@ def build_candidate_state(
             str(previous_identity), identity
         ):
             raise ScanStateError(
-                "committed scan state belongs to a different project root"
+                "committed scan state belongs to a different project root "
+                "(identity mismatch). This happens after cloning, moving, or "
+                "renaming the project directory. Remedy: re-run with --full "
+                "--apply to rebind the scan state to this root, or delete "
+                "project_docs/_scan_state.json and re-run as first-run."
             )
 
     comparison_previous = None if force_full else normalized_previous

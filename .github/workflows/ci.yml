@@ -31,6 +31,13 @@ jobs:
       - name: Run test suite
         run: python -m pytest skills/proj-doc-builder/tests -q
 
+      # README claims how many tests exist and how many pass on Windows.
+      # That number drifted on every test-file addition or split and was
+      # fixed by hand each time; this gate derives it from
+      # `pytest --collect-only` and fails CI on drift.
+      - name: Check README test counts
+        run: node scripts/sync-test-counts.mjs
+
   # Runs the suite inside a container, so pytest's tmp_path lands on overlayfs
   # instead of the runner's ext4. That is the only job that exercises the
   # "filesystem lacks renameat2 / directory fsync" degradation paths.

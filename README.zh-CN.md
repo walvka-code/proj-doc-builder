@@ -113,7 +113,7 @@ proj-doc-builder/                       # DSH bundle + 纯 CLI 仓库
 ├── skills/proj-doc-builder/            # 技能本体
 │   ├── SKILL.md                        # 入口契约：阶段、安全规则、CLI
 │   ├── references/                     # 模板、审计表、链接、Phase 4 等
-│   ├── tests/                          # 436 条 pytest 用例 + conftest.py
+│   ├── tests/                          # 469 条 pytest 用例 + conftest.py
 │   └── tools/
 │       ├── _paths.py                   # 子包 sys.path 引导
 │       ├── core/                       # 契约、配置、链接计算、CLAUDE 索引
@@ -234,7 +234,7 @@ Linux 上必须知道的三条：
 python -m pytest skills/proj-doc-builder/tests -q
 ```
 
-**436 个用例**（Windows：430 passed / 6 skipped；Linux 差异仅在于"Windows 句柄语义"用例反向跳过），全部使用 `tmp_path`，不触碰真实 `project_docs/`。锁定的不是"功能"而是**崩溃一致性**：
+**469 个用例**（Windows：461 passed / 8 skipped；Linux 上 6 条"Windows 句柄语义"用例反向跳过、2 条 POSIX 文件权限用例改为执行），全部使用 `tmp_path`，不触碰真实 `project_docs/`。锁定的不是"功能"而是**崩溃一致性**：
 
 - manifest 之前失败必须完整回滚；之后失败只准报 `installed/partial/unknown`，禁止回滚
 - `KeyboardInterrupt` 落在每一个 rename 前后的落点

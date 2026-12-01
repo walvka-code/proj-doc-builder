@@ -8,7 +8,7 @@ description: >
   以及「发现漂移要登记而不是粉饰」的纪律。
   Triggers: "同步文档", "project_docs", "文档树", "CLAUDE.md", "generate docs",
   "sync docs", "validate docs", "文档漂移", "权威顺序", "索引不是权威"
-version: "4.5.1"
+version: "4.5.2"
 disable-model-invocation: false
 user-invocable: true
 allowed-tools:
@@ -147,7 +147,12 @@ scanner 使用直接普通文件 SHA-256；相同 size/mtime 的内容变化也�
 - `--apply` 成功发布后会在 `project_docs/.quarantine/backup-<generation>/` 留一份自动备份，按 `[publish] max_history_entries`（默认 10）自动清理最旧的；`--restore [GENERATION_ID]` 可整体回退。
 - 增量运行默认只重新校验**本轮变更目录**对应的文档（`validation.scope = "changed-directories"`，`unchecked_count` 给出跳过数）：未变目录的文档在上次变更时已校验过。
 - `--full` 强制校验全部文档（`scope = "all-documents"`），并要求全量文件清单审计，是发布前的终审档位。
+  已提交基线存在时，`--full` 对**全部**文档启用 critical 严格阻断（advisory 检查 10/11/12 与概述句数仍只告警）；
+  这是终审与增量 dry-run 的唯一区别——增量只对变更目录 strict，未变更文档仅做 advisory 审计。
 - 环境在两次运行之间被其他进程改写（并行开发、CI）时，用 `--full`，不要依赖增量结论。
+- 克隆、移动或重命名项目目录后，已提交的 `project_docs/_scan_state.json` 仍绑定旧绝对路径根，
+  dry-run 会报 `committed scan state belongs to a different project root`；
+  用 `--full --apply` 重新绑定到新根（本条不丢历史，只重建基线），或删除该文件按首轮处理。
 
 **锁域留存与 `--prune-locks`（v4.4）**：
 

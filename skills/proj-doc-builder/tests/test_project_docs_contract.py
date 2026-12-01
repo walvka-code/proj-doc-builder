@@ -386,6 +386,34 @@ def test_atomic_json_is_stable_utf8_and_uses_unique_same_dir_temps(
     assert not list(tmp_path.glob(".manifest.json.*.tmp"))
 
 
+@pytest.mark.skipif(contract.os.name != "posix", reason="permission bits are POSIX-only")
+def test_atomic_write_preserves_existing_file_mode(tmp_path: Path) -> None:
+    """A replacement must keep the destination's permission bits, not silently switch to 0600."""
+    target = tmp_path / "doc.md"
+    target.write_bytes(b"old\n")
+    target.chmod(0o644)
+    contract.atomic_write_utf8(target, "new content\n")
+    assert target.read_bytes() == b"new content\n"
+    assert (target.stat().st_mode & 0o777) == 0o644
+
+    target.chmod(0o600)
+    contract.atomic_write_utf8(target, "again\n")
+    assert (target.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.skipif(contract.os.name != "posix", reason="permission bits are POSIX-only")
+def test_atomic_write_new_file_uses_umask_correct_mode(tmp_path: Path) -> None:
+    """A brand-new file must respect the process umask, not be locked to mkstemp's 0600."""
+    import os as _os
+    target = tmp_path / "fresh.md"
+    saved = _os.umask(0); _os.umask(saved)
+    expected = 0o666 & ~saved
+    contract.atomic_write_utf8(target, "hello\n")
+    actual = target.stat().st_mode & 0o777
+    assert actual != 0o600, "file mode stayed at mkstemp's 0600"
+    assert actual == expected
+
+
 def test_exclusive_lock_blocks_a_second_owner(tmp_path: Path) -> None:
     lock_path = tmp_path / "manifest.lock"
     with contract.exclusive_lock(lock_path, timeout=1.0):
